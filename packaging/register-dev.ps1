@@ -1,13 +1,19 @@
 param(
     [switch] $StageOnly,
+    [switch] $Launch,
     [string] $ExecutablePath,
     [string] $PackageDirectory
 )
 
 $ErrorActionPreference = 'Stop'
+Import-Module Microsoft.PowerShell.Utility
 $projectDirectory = Split-Path -Parent $PSScriptRoot
 if (!$PackageDirectory) {
-    $PackageDirectory = Join-Path $projectDirectory 'target/notifications-dev'
+    $PackageDirectory = if ($StageOnly) {
+        Join-Path $projectDirectory 'target/notifications-dev'
+    } else {
+        Join-Path $env:LOCALAPPDATA 'wi-notch/development-package'
+    }
 }
 $assetDirectory = Join-Path $packageDirectory 'Assets'
 
@@ -25,28 +31,84 @@ if (!$ExecutablePath) {
 }
 
 New-Item -ItemType Directory -Path $assetDirectory -Force | Out-Null
-Copy-Item -LiteralPath $ExecutablePath -Destination (Join-Path $packageDirectory 'wi-notch.exe') -Force
-Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'AppxManifest.xml') -Destination $packageDirectory -Force
+$packageDirectory = (Resolve-Path -LiteralPath $packageDirectory).Path
+$stagedExe = Join-Path $packageDirectory 'wi-notch.exe'
+$running = Get-Process -Name 'wi-notch' -ErrorAction SilentlyContinue |
+    Where-Object { $_.Path -eq $stagedExe }
+if (!(Test-Path -LiteralPath $stagedExe) -or
+    (Get-FileHash -LiteralPath $ExecutablePath).Hash -ne (Get-FileHash -LiteralPath $stagedExe).Hash) {
+    if ($running) {
+        throw 'Close wi-notch (Development) before running a newly built copy.'
+    }
+    Copy-Item -LiteralPath $ExecutablePath -Destination $stagedExe -Force
+}
+
+$manifest = Join-Path $packageDirectory 'AppxManifest.xml'
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'AppxManifest.xml') -Destination $manifest -Force
 
 Add-Type -AssemblyName System.Drawing
 foreach ($logo in @(@{ Name = 'StoreLogo.png'; Size = 50 }, @{ Name = 'Logo150.png'; Size = 150 }, @{ Name = 'Logo44.png'; Size = 44 })) {
+    $logoPath = Join-Path $assetDirectory $logo.Name
+    if ($Launch -and (Test-Path -LiteralPath $logoPath)) { continue }
     $size = $logo.Size
     $bitmap = [System.Drawing.Bitmap]::new($size, $size)
     $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
     try {
         $graphics.Clear([System.Drawing.Color]::FromArgb(27, 34, 48))
         $graphics.FillRectangle([System.Drawing.Brushes]::WhiteSmoke, [int]($size * 0.2), [int]($size * 0.4), [int]($size * 0.6), [int]($size * 0.2))
-        $bitmap.Save((Join-Path $assetDirectory $logo.Name), [System.Drawing.Imaging.ImageFormat]::Png)
+        $bitmap.Save($logoPath, [System.Drawing.Imaging.ImageFormat]::Png)
     } finally {
         $graphics.Dispose()
         $bitmap.Dispose()
     }
 }
 
-$manifest = Join-Path $packageDirectory 'AppxManifest.xml'
-if (!$StageOnly) {
-    Add-AppxPackage -Register $manifest
-    Write-Output 'Launch wi-notch (Development) from the Start menu.'
-} else {
+if ($StageOnly) {
     Write-Output $manifest
+    return
+}
+
+$definition = [xml](Get-Content -LiteralPath $manifest -Raw)
+$identity = $definition.Package.Identity
+Import-Module Appx
+$package = Get-AppxPackage -Name $identity.Name
+if (!$package -or $package.InstallLocation -ne $packageDirectory -or
+    $package.Version -ne [version]$identity.Version -or $package.Status -ne 'Ok') {
+    Add-AppxPackage -Register $manifest
+    $package = Get-AppxPackage -Name $identity.Name
+}
+
+if (!$Launch) {
+    Write-Output 'Launch wi-notch (Development) from the Start menu.'
+} elseif ($running) {
+    Write-Output 'wi-notch (Development) is already running.'
+} else {
+    $appId = "$($package.PackageFamilyName)!$($definition.Package.Applications.Application.Id)"
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class WiNotchActivation
+{
+    [ComImport, Guid("2e941141-7f97-4756-ba1d-9decde894a3d")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IApplicationActivationManager
+    {
+        [PreserveSig]
+        int ActivateApplication([MarshalAs(UnmanagedType.LPWStr)] string appId,
+            [MarshalAs(UnmanagedType.LPWStr)] string arguments, uint options, out uint processId);
+    }
+
+    public static uint Launch(string appId)
+    {
+        var managerClass = Type.GetTypeFromCLSID(new Guid("45ba127d-10a8-46ea-8ab7-56ea9078943c"));
+        var manager = (IApplicationActivationManager)Activator.CreateInstance(managerClass);
+        uint processId;
+        Marshal.ThrowExceptionForHR(manager.ActivateApplication(appId, null, 0, out processId));
+        return processId;
+    }
+}
+'@
+    $appProcessId = [WiNotchActivation]::Launch($appId)
+    Write-Output "Launched wi-notch (Development), PID $appProcessId."
 }

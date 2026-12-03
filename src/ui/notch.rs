@@ -354,12 +354,23 @@ impl Notch {
             self.music_player
                 .update(cx, |player, cx| player.set_visible(music_visible, cx));
         }
-        self.closing_panel = (matches!(mode, Mode::Compact | Mode::Collapsed)
-            && matches!(self.mode, Mode::Expanded(_) | Mode::Notifications))
-        .then_some(ClosingPanel {
+        let outgoing = self.closing_panel.unwrap_or(ClosingPanel {
             mode: self.mode,
             calendar: self.calendar,
         });
+        self.closing_panel = match mode {
+            Mode::Compact | Mode::Collapsed
+                if matches!(outgoing.mode, Mode::Expanded(_) | Mode::Notifications) =>
+            {
+                Some(outgoing)
+            }
+            Mode::Expanded(_) | Mode::Notifications
+                if outgoing.mode == Mode::Notifications || outgoing.calendar.is_some() =>
+            {
+                Some(outgoing)
+            }
+            _ => None,
+        };
         self.mode = mode;
         if mode != Mode::Compact {
             self.reactive_wave = ReactiveWave::default();
@@ -510,7 +521,12 @@ impl Notch {
     }
 
     fn toggle_calendar(&mut self, cx: &mut Context<Self>) {
-        if self.calendar.take().is_some() {
+        let outgoing_calendar = self.calendar.take();
+        self.closing_panel = Some(ClosingPanel {
+            mode: self.mode,
+            calendar: outgoing_calendar,
+        });
+        if outgoing_calendar.is_some() {
             if self.mode == Mode::Notifications {
                 self.notifications.mark_read();
             }
@@ -939,14 +955,6 @@ impl Notch {
         if page_transition.is_none() {
             self.page_switch = None;
         }
-        let closing = self.closing_panel;
-        let shown_mode = closing.map_or(self.mode, |panel| panel.mode);
-        let shown_calendar = closing.map_or(self.calendar, |panel| panel.calendar);
-        let visible_page = match (shown_mode, &page_transition) {
-            (Mode::Expanded(_), Some((frame, previous))) if !frame.incoming => Some(*previous),
-            (Mode::Expanded(page), _) => Some(page),
-            _ => None,
-        };
         let page_opacity = page_transition
             .as_ref()
             .map_or(1.0, |(frame, _)| frame.opacity);
@@ -958,21 +966,7 @@ impl Notch {
         let background = settings.background.color();
         let rounded = settings.corners == Corners::Rounded;
         let sync_visualizer = settings.sync_visualizer;
-        let prayer_visible = visible_page == Some(Page::PrayerTimes);
-        let prayer = if prayer_visible || self.mode == Mode::Expanded(Page::PrayerTimes) {
-            let now = Utc::now();
-            self.update_prayer_schedule(settings.prayer_city_id, now);
-            self.prayer_schedule
-                .as_ref()
-                .filter(|_| prayer_visible)
-                .map(|schedule| (schedule, now))
-        } else {
-            None
-        };
-        let today = prayer.map_or_else(
-            || Local::now().date_naive(),
-            |(schedule, now)| now.with_timezone(&schedule.city.zone).date_naive(),
-        );
+        let prayer_city_id = settings.prayer_city_id;
         let calendar_open = self.calendar.is_some();
         let screen_height = window.display(cx).map_or(f32::INFINITY, |display| {
             f32::from(display.bounds().size.height)
@@ -1020,12 +1014,18 @@ impl Notch {
             },
             (target.1 + prompt_height).min(screen_height),
         );
+        let switching_panels = self.closing_panel.is_some()
+            && matches!(self.mode, Mode::Expanded(_) | Mode::Notifications);
+        // Keep the taller panel visible until the notch reaches the next panel's height.
+        if switching_panels && self.height <= target.1 {
+            self.closing_panel = None;
+        }
         if target != self.target_size {
             let previous_height = self.target_size.1;
             let transition = if volume_hud.is_some() {
                 SizeTransition::Resize
-            } else if target.1 > previous_height {
-                SizeTransition::Expand
+            } else if switching_panels || target.1 > previous_height {
+                SizeTransition::Smooth
             } else if target.1 < previous_height && previous_height > VOLUME_HUD_SIZE.1 {
                 SizeTransition::Shrink
             } else {
@@ -1049,10 +1049,33 @@ impl Notch {
                 self.animation = None;
             }
         }
-        if closing.is_some() && self.animation.is_none() {
+        if self.closing_panel.is_some() && self.animation.is_none() {
             self.closing_panel = None;
             self.page_switch = None;
         }
+        let closing = self.closing_panel;
+        let shown_mode = closing.map_or(self.mode, |panel| panel.mode);
+        let shown_calendar = closing.map_or(self.calendar, |panel| panel.calendar);
+        let visible_page = match (shown_mode, &page_transition) {
+            (Mode::Expanded(_), Some((frame, previous))) if !frame.incoming => Some(*previous),
+            (Mode::Expanded(page), _) => Some(page),
+            _ => None,
+        };
+        let prayer_visible = visible_page == Some(Page::PrayerTimes);
+        let prayer = if prayer_visible || self.mode == Mode::Expanded(Page::PrayerTimes) {
+            let now = Utc::now();
+            self.update_prayer_schedule(prayer_city_id, now);
+            self.prayer_schedule
+                .as_ref()
+                .filter(|_| prayer_visible)
+                .map(|schedule| (schedule, now))
+        } else {
+            None
+        };
+        let today = prayer.map_or_else(
+            || Local::now().date_naive(),
+            |(schedule, now)| now.with_timezone(&schedule.city.zone).date_naive(),
+        );
         let volume_stretch = volume_hud.map_or(0.0, |frame| frame.stretch);
         if resizing || self.volume_stretch != volume_stretch {
             self.volume_stretch = volume_stretch;
@@ -1117,7 +1140,9 @@ impl Notch {
         {
             window.request_animation_frame();
         }
-        let player_opacity = if closing.is_some() {
+        let player_opacity = if closing.is_some() && switching_panels {
+            1.0
+        } else if closing.is_some() {
             closing_panel_opacity(panel_expansion)
         } else {
             ((panel_expansion - 0.6) / 0.35).clamp(0.0, 1.0)

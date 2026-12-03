@@ -42,7 +42,9 @@ cargo run --locked
 cargo test --locked
 ```
 
-The application is built with Rust and GPUI. It pins the community-published `gpui-pre` snapshot of Zed and its matching Windows platform support. The development package is available for testing package registration and notification access. [GPUI snapshot](https://crates.io/crates/gpui-pre/0.3.15) · [Development packaging guide](packaging/README.md)
+On Windows, `cargo run` launches the registered development package so Windows can remember your notification permission. Enable Developer Mode for the first registration, then approve access from the notch's bell. [Development packaging guide](packaging/README.md)
+
+The application uses the community-published `gpui-pre` snapshot of Zed and its matching Windows platform support. [GPUI snapshot](https://crates.io/crates/gpui-pre/0.3.15)
 
 ## Feedback
 

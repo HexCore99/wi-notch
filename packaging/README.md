@@ -1,13 +1,10 @@
 # Test Windows notifications in wi-notch
 
-Use the local development package on an x64 Windows PC with Developer Mode enabled to test wi-notch with package identity. Launch the registered app through Start.
+Use an x64 Windows PC with Developer Mode enabled for the first registration. From the repository root, run `cargo run --locked`. Cargo builds the app, updates the executable in `%LOCALAPPDATA%\wi-notch\development-package`, and launches it with the same Windows identity as **wi-notch (Development)** in Start. The registered folder survives `cargo clean`.
 
-1. Close wi-notch if it is running.
-2. From the repository root, run `powershell.exe -NoProfile -File .\packaging\register-dev.ps1`. It builds wi-notch and registers the development package from `target\notifications-dev`.
-3. Open **wi-notch (Development)** from Start. Click the bell, choose **Enable Windows notifications**, and respond to the Windows prompt.
-4. Move the pointer away from the notch and trigger a toast in a Windows app. The notch briefly shows a preview, and the bell opens the list.
+Click the bell, choose **Enable Windows notifications** if prompted, and allow access. Windows remembers the permission for later runs. Move the pointer away from the notch and trigger a toast in a Windows app to test it. Check **Settings → Privacy & security → Notifications** to change permission later.
 
-Use `-StageOnly` to build the package folder without registering it. You can also use the notification center from `cargo run` where Windows supports the unpackaged listener. Check **Settings → Privacy & security → Notifications** to change permission later.
+Close wi-notch before running a new build. The Cargo command returns after asking Windows to launch the app. To build and register without launching, use `powershell.exe -NoProfile -File .\packaging\register-dev.ps1`. Add `-StageOnly` to stage the package without registering it.
 
 To unregister the development app for your account, close it and run `Get-AppxPackage -Name HexCore99.WiNotch.Dev | Remove-AppxPackage` in PowerShell.
 
