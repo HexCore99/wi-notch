@@ -263,7 +263,7 @@ fn progress_marker(position: f32) -> impl IntoElement {
             let at = |x, y| center + point(px(x), px(y));
             let tail = 8.0_f32.min(position - prayer_position(0) + MARKER_SIZE / 2.0);
             let glow_bounds = Bounds::new(at(-3.5, -3.5), size(px(7.0), px(7.0)));
-            window.paint_shadows(
+            window.paint_drop_shadows(
                 glow_bounds,
                 px(3.5).into(),
                 &[BoxShadow {
@@ -271,6 +271,7 @@ fn progress_marker(position: f32) -> impl IntoElement {
                     offset: point(px(0.0), px(0.0)),
                     blur_radius: px(7.0),
                     spread_radius: px(0.5),
+                    inset: false,
                 }],
             );
 

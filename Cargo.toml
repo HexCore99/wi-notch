@@ -7,7 +7,8 @@ edition = "2024"
 adhan = "0.2.0"
 chrono = "0.4"
 chrono-tz = "0.10.4"
-gpui = "=0.2.2"
+gpui = { package = "gpui-pre", version = "=0.3.15", default-features = false }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.15", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png"] }
 raw-window-handle = { version = "0.6", features = ["std"] }
 roxmltree = "0.20"

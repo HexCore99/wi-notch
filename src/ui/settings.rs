@@ -58,7 +58,7 @@ impl SettingsView {
     ) -> Result<WindowHandle<Self>> {
         cx.open_window(
             WindowOptions {
-                window_bounds: Some(WindowBounds::centered(size(px(652.0), px(556.0)), cx)),
+                window_bounds: Some(WindowBounds::centered(None, size(px(652.0), px(556.0)), cx)),
                 titlebar: Some(TitlebarOptions {
                     title: Some("wi-notch Settings".into()),
                     appears_transparent: true,

@@ -288,7 +288,7 @@ impl Render for TextInput {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                    this.focus.focus(window);
+                    this.focus.focus(window, cx);
                     this.move_to(this.index_at(event.position.x), event.modifiers.shift);
                     cx.notify();
                 }),
@@ -336,7 +336,14 @@ impl Render for TextInput {
                                 rgba(0xba9cff55),
                             ));
                         }
-                        let _ = line.paint(layout.origin, layout.size.height, window, cx);
+                        let _ = line.paint(
+                            layout.origin,
+                            layout.size.height,
+                            TextAlign::Left,
+                            None,
+                            window,
+                            cx,
+                        );
                         if focused && selection.is_empty() {
                             let x = layout.left() + line.x_for_index(cursor);
                             window.paint_quad(fill(

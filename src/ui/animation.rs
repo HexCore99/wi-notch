@@ -62,10 +62,12 @@ pub struct SizeAnimation {
     start_time: Instant,
     duration: Duration,
     rebound: Option<(f32, f32)>,
+    expanding: bool,
 }
 
 impl SizeAnimation {
     pub(super) fn new(from: (f32, f32), to: (f32, f32), transition: SizeTransition) -> Self {
+        let expanding = matches!(transition, SizeTransition::Expand);
         let (duration, rebound) = match transition {
             SizeTransition::Expand => (PANEL_TRANSITION_DURATION, None),
             SizeTransition::Resize => (RESIZE_DURATION, None),
@@ -82,6 +84,7 @@ impl SizeAnimation {
             start_time: Instant::now(),
             duration,
             rebound,
+            expanding,
         }
     }
 
@@ -107,6 +110,8 @@ impl SizeAnimation {
                 let settle = (progress - CLOSE_REBOUND) / (1.0 - CLOSE_REBOUND);
                 (rebound, self.to, smoothstep(settle))
             }
+        } else if self.expanding {
+            (self.from, self.to, smoothstep(progress))
         } else {
             let shifted = smoothstep(progress) - 1.0;
             let eased = 1.0 + 2.2 * shifted.powi(3) + 1.2 * shifted.powi(2);
@@ -156,6 +161,13 @@ mod tests {
         }
 
         let opening = SizeAnimation::new((150.0, 35.0), expanded, SizeTransition::Expand);
+        let mut previous = (150.0, 35.0);
+        for ms in 0..675 {
+            let (width, height, _) = opening.sample_at(Duration::from_millis(ms));
+            assert!(width >= previous.0 && width <= expanded.0);
+            assert!(height >= previous.1 && height <= expanded.1);
+            previous = (width, height);
+        }
         assert_eq!(
             opening.sample_at(PANEL_TRANSITION_DURATION),
             (340.0, 162.0, true)

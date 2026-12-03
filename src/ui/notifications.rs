@@ -18,6 +18,7 @@ const ROW_GAP: f32 = 6.0;
 const ROW_STRIDE: f32 = ROW_HEIGHT + ROW_GAP;
 const LIST_PADDING: f32 = 4.0;
 const MAX_ROWS: usize = 6;
+pub(super) const MAX_LIST_HEIGHT: f32 = rows_height(MAX_ROWS);
 const SCROLL_DURATION: Duration = Duration::from_millis(120);
 const ROW_FADE_DURATION: Duration = Duration::from_millis(240);
 const ICON_SIZE: u32 = 18;
@@ -65,7 +66,7 @@ impl ScrollAnimation {
     }
 }
 
-fn rows_height(count: usize) -> f32 {
+const fn rows_height(count: usize) -> f32 {
     (count as f32 * ROW_STRIDE - ROW_GAP).max(0.0) + 2.0 * LIST_PADDING
 }
 
@@ -254,7 +255,7 @@ impl Notifications {
         &mut self,
         height: f32,
         window: &Window,
-        scroll: impl Fn(&ScrollWheelEvent, &mut Window, &mut App) + 'static,
+        scroll: impl Fn(&ScrollEvent, &mut Window, &mut App) + 'static,
         enable: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
         open_app: impl Fn(ToastKey, &mut App) + Clone + 'static,
         dismiss: impl Fn(ToastKey, &mut App) + Clone + 'static,
@@ -304,7 +305,7 @@ impl Notifications {
             if animating {
                 window.request_animation_frame();
             }
-            return panel.on_scroll_wheel(scroll).child(
+            return panel.on_scroll(scroll).child(
                 div()
                     .absolute()
                     .left(px(12.0))

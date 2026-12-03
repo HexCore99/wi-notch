@@ -12,7 +12,7 @@ use super::animation::{
 use super::calendar::{self, Calendar};
 use super::music_player::MusicPlayer;
 use super::notifications::{
-    Notifications, PREVIEW_HEIGHT, render_artwork, render_icon, render_icon_pixels,
+    MAX_LIST_HEIGHT, Notifications, PREVIEW_HEIGHT, render_artwork, render_icon, render_icon_pixels,
 };
 use super::prayer_times;
 use super::settings::{Page as SettingsPage, SettingsView};
@@ -37,6 +37,7 @@ const DATE_REVEAL_SECONDS: f32 = 0.38;
 const PLAYBACK_POLL_INTERVAL: Duration = Duration::from_millis(150);
 const PAGE_ARROW_WIDTH: f32 = 24.0;
 const PAGE_ARROW_HEIGHT: f32 = 26.0;
+const SURFACE_WIDTH: f32 = EXPANDED_SIZE.0 + 20.0;
 pub(super) const PAGE_BODY_WIDTH: f32 = EXPANDED_SIZE.0 - PAGE_ARROW_WIDTH * 2.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -120,9 +121,17 @@ pub struct Notch {
 }
 
 impl Notch {
+    pub fn surface_size(compact_height: f32, screen_height: Pixels) -> Size<Pixels> {
+        size(
+            px(SURFACE_WIDTH),
+            px(compact_height + MAX_LIST_HEIGHT + PROMPT_HEIGHT).min(screen_height),
+        )
+    }
+
     pub fn new(
         width: f32,
         height: f32,
+        displays: Vec<Monitor>,
         appearance: Entity<AppearanceSettings>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -291,7 +300,7 @@ impl Notch {
             date_reveal: 0.0,
             date_reveal_frame: None,
             volume_stretch: 0.0,
-            displays: monitors(),
+            displays,
             _placement_watch: placement_watch,
             _playback_watch: playback_watch,
             _volume_watch: volume_watch,
@@ -820,15 +829,20 @@ impl Notch {
             && let Err(error) = crate::windows::window::place_notch(
                 window,
                 cx,
-                self.width + self.volume_stretch.abs(),
-                self.height,
-                self.volume_stretch / 2.0,
+                Self::surface_size(self.compact_size.1, monitor.bounds.size.height),
+                self.visible_bounds(),
                 settings.top_gap,
                 monitor,
             )
         {
             eprintln!("Failed to position the notch: {error}");
         }
+    }
+
+    fn visible_bounds(&self) -> Bounds<Pixels> {
+        let width = self.width + self.volume_stretch.abs();
+        let left = (SURFACE_WIDTH - width + self.volume_stretch) / 2.0;
+        Bounds::new(point(px(left), px(0.0)), size(px(width), px(self.height)))
     }
 
     fn open_settings(&mut self, cx: &mut Context<Self>) {
@@ -876,6 +890,15 @@ impl Notch {
 
 impl Render for Notch {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .relative()
+            .size_full()
+            .child(self.render_notch(window, cx))
+    }
+}
+
+impl Notch {
+    fn render_notch(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let pomodoro_prompt = self.pomodoro.awaiting_choice();
         let prompt_height = if pomodoro_prompt { PROMPT_HEIGHT } else { 0.0 };
         let panel_top = self.compact_size.1 + prompt_height;
@@ -887,13 +910,10 @@ impl Render for Notch {
         };
         let hovered = window.is_window_hovered()
             && resting_size.is_none_or(|(width, height)| {
-                let viewport = window.viewport_size();
-                if viewport.width <= px(width) && viewport.height <= px(height) {
-                    return true;
-                }
-                // A wider volume bar should only open the player over the resting notch.
-                let inset =
-                    ((f32::from(viewport.width) - width - self.volume_stretch) / 2.0).max(0.0);
+                // During a resize, only the centered resting area should open the player.
+                let width = width.min(self.width);
+                let height = height.min(self.height);
+                let inset = (SURFACE_WIDTH - width) / 2.0;
                 let bounds = Bounds::new(point(px(inset), px(0.0)), size(px(width), px(height)));
                 crate::windows::window::cursor_in_client_bounds(window, bounds)
             });
@@ -1038,7 +1058,8 @@ impl Render for Notch {
             self.volume_stretch = volume_stretch;
             self.sync_placement(window, cx);
         }
-        let width = self.width + self.volume_stretch.abs();
+        let bounds = self.visible_bounds();
+        let width = f32::from(bounds.size.width);
 
         let expansion = ((self.width - self.compact_size.0)
             / (EXPANDED_SIZE.0 - self.compact_size.0))
@@ -1106,9 +1127,11 @@ impl Render for Notch {
 
         let notch = div()
             .id("notch")
-            .w(px(width))
-            .h(px(self.height))
-            .relative()
+            .absolute()
+            .left(bounds.origin.x)
+            .top(bounds.origin.y)
+            .w(bounds.size.width)
+            .h(bounds.size.height)
             .flex()
             .flex_col()
             .items_center()
@@ -1325,7 +1348,7 @@ impl Render for Notch {
                             .panel(
                                 height,
                                 window,
-                                cx.listener(move |this, event: &ScrollWheelEvent, window, cx| {
+                                cx.listener(move |this, event: &ScrollEvent, window, cx| {
                                     if this.notifications.scroll(
                                         height,
                                         event.delta,

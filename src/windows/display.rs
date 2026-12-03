@@ -12,11 +12,12 @@ use ::windows::Win32::{
     },
 };
 use ::windows::core::{BOOL, PCWSTR};
-use gpui::{Bounds, Pixels, point, px, size};
+use gpui::{Bounds, DisplayId, Pixels, point, px, size};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Monitor {
     pub index: u32,
+    pub display_id: DisplayId,
     pub device: String,
     device_path: Option<String>,
     pub bounds: Bounds<Pixels>,
@@ -97,6 +98,8 @@ fn read_monitor(index: u32, handle: HMONITOR) -> Option<Monitor> {
     let device = String::from_utf16_lossy(&info.szDevice);
     Some(Monitor {
         index,
+        // GPUI's Windows backend uses the native HMONITOR as the display ID.
+        display_id: DisplayId::new(handle.0 as u64),
         device_path: monitor_device_path(&info.szDevice),
         device: device
             .trim_end_matches('\0')
@@ -144,6 +147,7 @@ mod tests {
     fn named_monitor_wins_and_missing_monitor_falls_back_to_primary() {
         let secondary = Monitor {
             index: 0,
+            display_id: DisplayId::new(1),
             device: "DISPLAY2".into(),
             device_path: Some("monitor-path-b".into()),
             bounds: Bounds::new(point(px(-1280.0), px(0.0)), size(px(1280.0), px(720.0))),
@@ -152,6 +156,7 @@ mod tests {
         };
         let primary = Monitor {
             index: 1,
+            display_id: DisplayId::new(2),
             device: "DISPLAY1".into(),
             device_path: Some("monitor-path-a".into()),
             primary: true,
@@ -173,6 +178,7 @@ mod tests {
     fn physical_selection_survives_primary_and_source_changes() {
         let original = Monitor {
             index: 0,
+            display_id: DisplayId::new(1),
             device: "DISPLAY1".into(),
             device_path: Some("monitor-path-a".into()),
             bounds: Bounds::new(point(px(0.0), px(0.0)), size(px(1920.0), px(1080.0))),
@@ -182,6 +188,7 @@ mod tests {
         let saved = original.identity().to_owned();
         let moved = Monitor {
             index: 1,
+            display_id: DisplayId::new(2),
             device: "DISPLAY2".into(),
             bounds: Bounds::new(point(px(-1920.0), px(0.0)), original.bounds.size),
             primary: false,

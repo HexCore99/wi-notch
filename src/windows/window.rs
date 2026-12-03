@@ -1,7 +1,10 @@
 use ::windows::Win32::Foundation::{
     ERROR_SUCCESS, GetLastError, LPARAM, LRESULT, POINT, SetLastError, WPARAM,
 };
-use ::windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
+use ::windows::Win32::Graphics::Gdi::{
+    ClientToScreen, CreateRectRgnIndirect, DeleteObject, GetWindowRgnBox, SIMPLEREGION,
+    ScreenToClient, SetWindowRgn,
+};
 use ::windows::Win32::UI::HiDpi::GetDpiForWindow;
 use ::windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GWL_STYLE, GetClientRect, GetCursorPos, GetWindowLongPtrW, GetWindowRect,
@@ -133,9 +136,8 @@ fn window_app_id(hwnd: HWND) -> Option<String> {
 pub fn place_notch(
     window: &gpui::Window,
     cx: &gpui::App,
-    width: f32,
-    height: f32,
-    horizontal_offset: f32,
+    surface: gpui::Size<gpui::Pixels>,
+    visible: gpui::Bounds<gpui::Pixels>,
     top_gap: u32,
     monitor: &Monitor,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -175,43 +177,60 @@ pub fn place_notch(
     let frame_width = ((outer_width - inner_width) as f32 * scale_ratio).round() as i32;
     let frame_height = ((outer_height - inner_height) as f32 * scale_ratio).round() as i32;
 
-    let new_width = (width * scale).round() as i32 + frame_width;
-    let new_height = (height * scale).round() as i32 + frame_height;
+    let device_pixels = |pixels| f32::from(pixels) * scale;
+    let new_width = device_pixels(surface.width).round() as i32 + frame_width;
+    let new_height = device_pixels(surface.height).round() as i32 + frame_height;
 
     let origin =
-        notch_origin_for_height(monitor.bounds, gpui::px(width), gpui::px(height), top_gap);
+        notch_origin_for_height(monitor.bounds, surface.width, visible.size.height, top_gap);
     // SetWindowPos moves the outer window. Offset it to place the visible client area.
     let inset_x = ((client_origin.x - outer.left) as f32 * scale_ratio).round() as i32;
     let inset_y = ((client_origin.y - outer.top) as f32 * scale_ratio).round() as i32;
-    let x = ((f32::from(origin.x) + horizontal_offset) * scale).round() as i32 - inset_x;
-    let y = (f32::from(origin.y) * scale).round() as i32 - inset_y;
+    let x = device_pixels(origin.x).round() as i32 - inset_x;
+    let y = device_pixels(origin.y).round() as i32 - inset_y;
+
+    // Limit mouse input to the panel while GPUI draws into a steady client area.
+    let region = RECT {
+        left: device_pixels(visible.origin.x).floor() as i32 + inset_x,
+        top: inset_y,
+        right: device_pixels(visible.origin.x + visible.size.width).ceil() as i32 + inset_x,
+        bottom: device_pixels(visible.size.height).ceil() as i32 + inset_y,
+    };
+    let mut current_region = RECT::default();
+    let update_region = unsafe { GetWindowRgnBox(hwnd, &mut current_region) } != SIMPLEREGION
+        || current_region != region;
 
     // Windows can move or hide the HWND even when the saved position hasn't changed.
-    if outer.left == x
-        && outer.top == y
-        && outer_width == new_width
-        && outer_height == new_height
-        && unsafe { IsWindowVisible(hwnd) }.as_bool()
-    {
+    let moved = outer.left != x || outer.top != y;
+    let resized = outer_width != new_width || outer_height != new_height;
+    let update_position = moved || resized || !unsafe { IsWindowVisible(hwnd) }.as_bool();
+    if !update_position && !update_region {
         return Ok(());
     }
 
     // Run after current gpui update has finished
     cx.foreground_executor()
         .spawn(async move {
-            let result = unsafe {
-                SetWindowPos(
-                    hwnd,
-                    None,
-                    x,
-                    y,
-                    new_width,
-                    new_height,
-                    SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW,
-                )
-            };
-            if let Err(error) = result {
-                eprintln!("Failed to position the notch: {error}");
+            if update_position {
+                let mut flags = SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW;
+                if !resized {
+                    flags |= SWP_NOSIZE;
+                }
+                if let Err(error) =
+                    unsafe { SetWindowPos(hwnd, None, x, y, new_width, new_height, flags) }
+                {
+                    eprintln!("Failed to position the notch: {error}");
+                }
+            }
+            if update_region {
+                let clip = unsafe { CreateRectRgnIndirect(&region) };
+                if clip.is_invalid() {
+                    eprintln!("Failed to create the notch window region");
+                } else if unsafe { SetWindowRgn(hwnd, Some(clip), true) } == 0 {
+                    // Windows takes ownership only when SetWindowRgn succeeds.
+                    let _ = unsafe { DeleteObject(clip.into()) };
+                    eprintln!("Failed to update the notch window region");
+                }
             }
         })
         .detach();
