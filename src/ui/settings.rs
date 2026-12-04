@@ -1,3 +1,4 @@
+mod animation;
 mod appearance;
 mod display;
 mod general;
@@ -5,6 +6,7 @@ mod pomodoro;
 mod prayer;
 mod text_input;
 
+use animation::AnimationPage;
 use appearance::AppearancePage;
 use display::DisplayPage;
 use general::GeneralPage;
@@ -24,6 +26,7 @@ const MUTED_TEXT: u32 = 0xa8a8aa;
 pub(super) enum Page {
     General,
     Appearance,
+    Animation,
     Display,
     PrayerTimes,
     Pomodoro,
@@ -34,6 +37,7 @@ impl Page {
         match self {
             Self::General => "General",
             Self::Appearance => "Appearance",
+            Self::Animation => "Animation",
             Self::Display => "Display",
             Self::PrayerTimes => "Prayer Times",
             Self::Pomodoro => "Pomodoro",
@@ -45,6 +49,7 @@ pub struct SettingsView {
     page: Page,
     general_page: Entity<GeneralPage>,
     appearance_page: Entity<AppearancePage>,
+    animation_page: Entity<AnimationPage>,
     display_page: Entity<DisplayPage>,
     prayer_page: Entity<PrayerPage>,
     pomodoro_page: Entity<PomodoroPage>,
@@ -76,6 +81,7 @@ impl SettingsView {
                     page,
                     general_page: cx.new(|_| GeneralPage::new(appearance.clone())),
                     appearance_page: cx.new(|_| AppearancePage::new(appearance.clone())),
+                    animation_page: cx.new(|_| AnimationPage::new(appearance.clone())),
                     display_page: cx.new(|_| DisplayPage::new(appearance.clone())),
                     prayer_page: cx.new(|cx| PrayerPage::new(appearance.clone(), cx)),
                     pomodoro_page: cx.new(|cx| PomodoroPage::new(appearance, cx)),
@@ -102,6 +108,14 @@ impl SettingsView {
                 rgb(0x4f7eca),
             ),
             Page::Appearance => (sidebar_icon("circle-half.svg"), rgb(0x56627a)),
+            Page::Animation => (
+                div()
+                    .font_family("Segoe UI Symbol")
+                    .text_size(px(14.0))
+                    .child("↔")
+                    .into_any_element(),
+                rgb(0x316e68),
+            ),
             Page::Display => (sidebar_icon("display-fill.svg"), rgb(0x5454d4)),
             Page::PrayerTimes => (
                 div()
@@ -149,6 +163,7 @@ impl Render for SettingsView {
         let content = match self.page {
             Page::General => self.general_page.clone().into_any_element(),
             Page::Appearance => self.appearance_page.clone().into_any_element(),
+            Page::Animation => self.animation_page.clone().into_any_element(),
             Page::Display => self.display_page.clone().into_any_element(),
             Page::PrayerTimes => self.prayer_page.clone().into_any_element(),
             Page::Pomodoro => self.pomodoro_page.clone().into_any_element(),
@@ -184,6 +199,7 @@ impl Render for SettingsView {
                     )
                     .child(self.sidebar_item(Page::General, cx))
                     .child(self.sidebar_item(Page::Appearance, cx))
+                    .child(self.sidebar_item(Page::Animation, cx))
                     .child(self.sidebar_item(Page::Display, cx))
                     .child(self.sidebar_item(Page::PrayerTimes, cx))
                     .child(self.sidebar_item(Page::Pomodoro, cx)),
@@ -308,6 +324,31 @@ fn setting_switch(id: &'static str, on: bool) -> Stateful<Div> {
         .bg(rgb(if on { 0x30c759 } else { 0x47474a }))
         .cursor_pointer()
         .child(div().size(px(14.0)).rounded_full().bg(rgb(0xffffff)))
+}
+
+fn step_button(
+    increase: bool,
+    enabled: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let label = if increase { "+" } else { "−" };
+    div()
+        .id(label)
+        .size(px(26.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_md()
+        .bg(rgb(CONTROL_BACKGROUND))
+        .text_size(px(17.0))
+        .child(label)
+        .when(!enabled, |button| button.opacity(0.4))
+        .when(enabled, |button| {
+            button
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(CONTROL_HOVER)))
+                .on_click(on_click)
+        })
 }
 
 fn save_error() -> Div {

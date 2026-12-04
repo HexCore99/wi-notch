@@ -1,8 +1,8 @@
 use gpui::{prelude::*, *};
 
 use super::{
-    CONTROL_BACKGROUND, CONTROL_HOVER, MUTED_TEXT, save_error, setting_group, setting_row,
-    setting_switch, update_settings,
+    MUTED_TEXT, save_error, setting_group, setting_row, setting_switch, step_button,
+    update_settings,
 };
 use crate::appearance::{
     AppearanceSettings, MAX_IDLE_COLLAPSE_DELAY_SECS, MIN_IDLE_COLLAPSE_DELAY_SECS,
@@ -31,36 +31,21 @@ impl GeneralPage {
     }
 
     fn delay_button(increase: bool, enabled: bool, cx: &Context<Self>) -> Stateful<Div> {
-        let label = if increase { "+" } else { "−" };
-        div()
-            .id(label)
-            .size(px(26.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded_md()
-            .bg(rgb(CONTROL_BACKGROUND))
-            .text_size(px(17.0))
-            .child(label)
-            .when(!enabled, |button| button.opacity(0.4))
-            .when(enabled, |button| {
-                button
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgb(CONTROL_HOVER)))
-                    .on_click(cx.listener(move |page, _, _, cx| {
-                        page.update_settings(
-                            |settings| {
-                                let seconds = settings.idle_collapse_seconds();
-                                let next = if increase { seconds + 5 } else { seconds - 5 };
-                                settings.idle_collapse_delay_secs = next.clamp(
-                                    MIN_IDLE_COLLAPSE_DELAY_SECS,
-                                    MAX_IDLE_COLLAPSE_DELAY_SECS,
-                                );
-                            },
-                            cx,
-                        );
-                    }))
-            })
+        step_button(
+            increase,
+            enabled,
+            cx.listener(move |page, _, _, cx| {
+                page.update_settings(
+                    |settings| {
+                        let seconds = settings.idle_collapse_seconds();
+                        let next = if increase { seconds + 5 } else { seconds - 5 };
+                        settings.idle_collapse_delay_secs =
+                            next.clamp(MIN_IDLE_COLLAPSE_DELAY_SECS, MAX_IDLE_COLLAPSE_DELAY_SECS);
+                    },
+                    cx,
+                );
+            }),
+        )
     }
 }
 

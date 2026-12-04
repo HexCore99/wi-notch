@@ -41,6 +41,8 @@ fn main() {
                 display_id: Some(monitor.display_id),
                 titlebar: None,
                 kind: WindowKind::PopUp,
+                // The notch animates on hover without taking keyboard focus.
+                inactive_frame_interval: None,
                 is_resizable: false,
                 is_minimizable: false,
                 window_background: WindowBackgroundAppearance::Transparent,

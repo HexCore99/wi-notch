@@ -11,6 +11,44 @@ use crate::prayer::{DHAKA_ID, ReminderSettings};
 
 pub const MIN_IDLE_COLLAPSE_DELAY_SECS: u32 = 5;
 pub const MAX_IDLE_COLLAPSE_DELAY_SECS: u32 = 300;
+pub const MIN_ANIMATION_MS: u32 = 100;
+pub const MAX_ANIMATION_MS: u32 = 1500;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct AnimationSettings {
+    expand_ms: u32,
+    shrink_ms: u32,
+}
+
+impl Default for AnimationSettings {
+    fn default() -> Self {
+        Self {
+            expand_ms: 675,
+            shrink_ms: 675,
+        }
+    }
+}
+
+impl AnimationSettings {
+    pub fn duration_ms(self, expanding: bool) -> u32 {
+        let duration = if expanding {
+            self.expand_ms
+        } else {
+            self.shrink_ms
+        };
+        duration.clamp(MIN_ANIMATION_MS, MAX_ANIMATION_MS)
+    }
+
+    pub fn set_duration_ms(&mut self, expanding: bool, duration: u32) {
+        let duration = duration.clamp(MIN_ANIMATION_MS, MAX_ANIMATION_MS);
+        if expanding {
+            self.expand_ms = duration;
+        } else {
+            self.shrink_ms = duration;
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -42,6 +80,7 @@ pub enum Corners {
 pub struct AppearanceSettings {
     pub background: Background,
     pub corners: Corners,
+    pub animation: AnimationSettings,
     pub top_gap: u32,
     pub offset: u32,
     pub monitor: Option<String>,
@@ -60,6 +99,7 @@ impl Default for AppearanceSettings {
         Self {
             background: Background::Black,
             corners: Corners::Rounded,
+            animation: AnimationSettings::default(),
             top_gap: 0,
             offset: 5,
             monitor: None,
@@ -144,6 +184,7 @@ mod tests {
         let defaults = AppearanceSettings {
             background: Background::Black,
             corners: Corners::Rounded,
+            animation: AnimationSettings::default(),
             top_gap: 0,
             offset: 5,
             monitor: None,
@@ -174,6 +215,7 @@ mod tests {
         let settings = AppearanceSettings::load_from(directory.path());
         assert_eq!(settings.background, Background::Charcoal);
         assert_eq!(settings.corners, Corners::Square);
+        assert_eq!(settings.animation, AnimationSettings::default());
         assert_eq!(settings.top_gap, 0);
         assert_eq!(settings.offset, 5);
         assert_eq!(settings.monitor, None);
@@ -224,6 +266,10 @@ mod tests {
         let settings = AppearanceSettings {
             background: Background::Charcoal,
             corners: Corners::Square,
+            animation: AnimationSettings {
+                expand_ms: 400,
+                shrink_ms: 850,
+            },
             top_gap: 125,
             offset: 15,
             monitor: Some("DISPLAY2".into()),

@@ -6,9 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::animation::{
-    PageDirection, SizeAnimation, SizeTransition, closing_panel_opacity, page_transition_frame,
-};
+use super::animation::{PageDirection, SizeAnimation, page_transition_frame};
 use super::calendar::{self, Calendar};
 use super::music_player::MusicPlayer;
 use super::notifications::{
@@ -33,7 +31,6 @@ use gpui::{prelude::*, *};
 use playback_wave::{PEAK_INTERVAL, ReactiveWave, WaveFrame};
 use pomodoro::{PROMPT_HEIGHT, Pomodoro};
 
-const DATE_REVEAL_SECONDS: f32 = 0.38;
 const PLAYBACK_POLL_INTERVAL: Duration = Duration::from_millis(150);
 const PAGE_ARROW_WIDTH: f32 = 24.0;
 const PAGE_ARROW_HEIGHT: f32 = 26.0;
@@ -94,8 +91,6 @@ pub struct Notch {
     animation: Option<SizeAnimation>,
     closing_panel: Option<ClosingPanel>,
     page_switch: Option<(Instant, PageDirection, Page)>,
-    date_reveal: f32,
-    date_reveal_frame: Option<Instant>,
     volume_stretch: f32,
     displays: Vec<Monitor>,
     _placement_watch: Task<()>,
@@ -297,8 +292,6 @@ impl Notch {
             animation: None,
             closing_panel: None,
             page_switch: None,
-            date_reveal: 0.0,
-            date_reveal_frame: None,
             volume_stretch: 0.0,
             displays,
             _placement_watch: placement_watch,
@@ -522,9 +515,9 @@ impl Notch {
 
     fn toggle_calendar(&mut self, cx: &mut Context<Self>) {
         let outgoing_calendar = self.calendar.take();
-        self.closing_panel = Some(ClosingPanel {
+        self.closing_panel = outgoing_calendar.map(|calendar| ClosingPanel {
             mode: self.mode,
-            calendar: outgoing_calendar,
+            calendar: Some(calendar),
         });
         if outgoing_calendar.is_some() {
             if self.mode == Mode::Notifications {
@@ -971,7 +964,7 @@ impl Notch {
         let screen_height = window.display(cx).map_or(f32::INFINITY, |display| {
             f32::from(display.bounds().size.height)
         });
-        let volume = self.volume_feedback.frame(Instant::now());
+        let volume = self.volume_feedback.frame(now);
         let standalone_reminder = self.prayer_banner.filter(|_| {
             !pomodoro_prompt
                 && matches!(
@@ -1014,42 +1007,28 @@ impl Notch {
             },
             (target.1 + prompt_height).min(screen_height),
         );
-        let switching_panels = self.closing_panel.is_some()
-            && matches!(self.mode, Mode::Expanded(_) | Mode::Notifications);
-        // Keep the taller panel visible until the notch reaches the next panel's height.
-        if switching_panels && self.height <= target.1 {
-            self.closing_panel = None;
-        }
+        let current_size = (self.width, self.height);
         if target != self.target_size {
-            let previous_height = self.target_size.1;
-            let transition = if volume_hud.is_some() {
-                SizeTransition::Resize
-            } else if switching_panels || target.1 > previous_height {
-                SizeTransition::Smooth
-            } else if target.1 < previous_height && previous_height > VOLUME_HUD_SIZE.1 {
-                SizeTransition::Shrink
-            } else {
-                SizeTransition::Resize
-            };
+            let expanding =
+                target.1 > self.height || (target.1 == self.height && target.0 > self.width);
+            let duration = Duration::from_millis(settings.animation.duration_ms(expanding).into());
             self.target_size = target;
-            self.animation = Some(SizeAnimation::new(
-                (self.width, self.height),
-                target,
-                transition,
-            ));
+            self.animation = (current_size != target)
+                .then(|| SizeAnimation::new(current_size, target, now, duration));
         }
-        let resizing = self.animation.is_some();
         if let Some(animation) = &self.animation {
-            let (width, height, finished) = animation.sample();
-            let (min_width, min_height) = animation.min_size();
-            self.width = width.max(self.compact_size.0.min(min_width));
-            let min_height = self.compact_size.1.min(min_height).min(screen_height);
-            self.height = height.clamp(min_height, screen_height);
+            let (width, height, finished) = animation.sample(now);
+            self.width = width;
+            self.height = height.min(screen_height);
             if finished {
                 self.animation = None;
             }
         }
-        if self.closing_panel.is_some() && self.animation.is_none() {
+        let switching_panels = matches!(self.mode, Mode::Expanded(_) | Mode::Notifications);
+        // Keep the taller panel visible while it is being clipped to the next panel's height.
+        if self.closing_panel.is_some()
+            && (self.animation.is_none() || (switching_panels && self.height <= target.1))
+        {
             self.closing_panel = None;
             self.page_switch = None;
         }
@@ -1077,7 +1056,7 @@ impl Notch {
             |(schedule, now)| now.with_timezone(&schedule.city.zone).date_naive(),
         );
         let volume_stretch = volume_hud.map_or(0.0, |frame| frame.stretch);
-        if resizing || self.volume_stretch != volume_stretch {
+        if (self.width, self.height) != current_size || self.volume_stretch != volume_stretch {
             self.volume_stretch = volume_stretch;
             self.sync_placement(window, cx);
         }
@@ -1087,32 +1066,27 @@ impl Notch {
         let expansion = ((self.width - self.compact_size.0)
             / (EXPANDED_SIZE.0 - self.compact_size.0))
             .clamp(0.0, 1.0);
+        let list_height = self
+            .notifications
+            .list_height()
+            .min(screen_height - panel_top);
         // The prompt keeps the notch wide while the panel beneath it shrinks.
         let panel_expansion = if pomodoro_prompt {
-            expansion.min(
-                ((self.height - panel_top) / (EXPANDED_SIZE.1 - self.compact_size.1))
-                    .clamp(0.0, 1.0),
-            )
+            let panel_height = if shown_mode == Mode::Notifications {
+                list_height
+            } else {
+                EXPANDED_SIZE.1 - self.compact_size.1
+            };
+            expansion.min(((self.height - panel_top) / panel_height.max(1.0)).clamp(0.0, 1.0))
         } else {
             expansion
         };
 
-        // Let the date reveal gradually even when the window width grows quickly.
-        let date_limit = if volume_hud.is_some() {
+        let date_opacity = if volume_hud.is_some() {
             0.0
         } else {
-            ((expansion - 0.25) / 0.70).clamp(0.0, 1.0)
+            ((expansion - 0.25) / 0.75).clamp(0.0, 1.0)
         };
-        if target.0 > self.compact_size.0 && self.date_reveal < date_limit {
-            let now = Instant::now();
-            let previous_frame = self.date_reveal_frame.replace(now).unwrap_or(now);
-            let progress = (now - previous_frame).as_secs_f32() / DATE_REVEAL_SECONDS;
-            self.date_reveal = (self.date_reveal + progress).min(date_limit);
-        } else {
-            self.date_reveal_frame = None;
-            self.date_reveal = self.date_reveal.min(date_limit);
-        }
-        let date_opacity = self.date_reveal;
         let wave = self
             .playback_started
             .filter(|_| {
@@ -1132,9 +1106,7 @@ impl Notch {
                 }
             });
         if self.animation.is_some()
-            || self.date_reveal_frame.is_some()
             || page_transition.is_some()
-            || closing.is_some()
             || volume.is_some_and(|frame| frame.animating)
             || wave.as_ref().is_some_and(|frame| frame.animating)
         {
@@ -1142,10 +1114,8 @@ impl Notch {
         }
         let player_opacity = if closing.is_some() && switching_panels {
             1.0
-        } else if closing.is_some() {
-            closing_panel_opacity(panel_expansion)
         } else {
-            ((panel_expansion - 0.6) / 0.35).clamp(0.0, 1.0)
+            ((panel_expansion - 0.55) / 0.40).clamp(0.0, 1.0)
         };
         let content_opacity = player_opacity * page_opacity;
         let page_body_visible = shown_calendar.is_none() && content_opacity > 0.0;
@@ -1181,7 +1151,7 @@ impl Notch {
             );
         }
 
-        if self.mode == Mode::Collapsed && closing.is_none() && !pomodoro_prompt {
+        if self.mode == Mode::Collapsed && self.height <= COLLAPSED_SIZE.1 && !pomodoro_prompt {
             return notch;
         }
 
@@ -1203,12 +1173,15 @@ impl Notch {
             .flex_none()
             .flex()
             .items_center()
-            .when(self.mode == Mode::Collapsed && !pomodoro_prompt, |header| {
-                let opacity = ((self.height - COLLAPSED_SIZE.1)
-                    / (self.compact_size.1 - COLLAPSED_SIZE.1))
-                    .clamp(0.0, 1.0);
-                header.opacity(opacity)
-            });
+            .when(
+                self.height < self.compact_size.1 && !pomodoro_prompt,
+                |header| {
+                    let opacity = ((self.height - COLLAPSED_SIZE.1)
+                        / (self.compact_size.1 - COLLAPSED_SIZE.1))
+                        .clamp(0.0, 1.0);
+                    header.opacity(opacity)
+                },
+            );
         let header = if let Some((reminder, _)) = self.prayer_banner {
             header.child(prayer_times::reminder_banner(reminder))
         } else if let Some(volume) = volume {
@@ -1224,15 +1197,31 @@ impl Notch {
                 header.relative().left(page_offset).opacity(page_opacity)
             });
             if let Some((schedule, now)) = prayer {
-                let (reveal, opacity) = if closing.is_some() {
-                    (date_opacity, 1.0)
-                } else {
-                    (1.0, player_opacity)
-                };
-                header.child(
-                    prayer_times::header(schedule, now, self.date_label(today, cx), reveal)
-                        .opacity(opacity),
-                )
+                header
+                    .relative()
+                    .w_full()
+                    .justify_center()
+                    .child(
+                        prayer_times::header(
+                            schedule,
+                            now,
+                            self.date_label(today, cx),
+                            date_opacity,
+                        )
+                        .opacity(player_opacity),
+                    )
+                    .when(player_opacity < 1.0, |header| {
+                        header.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .opacity(1.0 - player_opacity)
+                                .child(self.clock.clone()),
+                        )
+                    })
             } else if self.mode == Mode::Compact && self.pomodoro.in_cycle() && date_opacity == 0.0
             {
                 header
@@ -1297,6 +1286,7 @@ impl Notch {
                     notch.child(
                         div()
                             .relative()
+                            .flex_none()
                             .left(page_offset)
                             .opacity(content_opacity)
                             .child(self.music_player.clone()),
@@ -1309,6 +1299,7 @@ impl Notch {
                     notch.child(
                         prayer_times::panel(schedule, now, background)
                             .relative()
+                            .flex_none()
                             .left(page_offset)
                             .opacity(content_opacity),
                     )
@@ -1320,6 +1311,7 @@ impl Notch {
                     notch.child(
                         self.pomodoro_panel(now, cx)
                             .relative()
+                            .flex_none()
                             .left(page_offset)
                             .opacity(content_opacity),
                     )
@@ -1359,23 +1351,18 @@ impl Notch {
             .when(
                 shown_calendar.is_none()
                     && shown_mode == Mode::Notifications
-                    && (closing.is_none() || player_opacity > 0.0),
+                    && player_opacity > 0.0,
                 |notch| {
                     let view = cx.weak_entity();
                     let dismiss_view = view.clone();
-                    let height = if closing.is_some() {
-                        self.height
-                    } else {
-                        self.height.min(target.1)
-                    } - panel_top;
                     notch.child(
                         self.notifications
                             .panel(
-                                height,
+                                list_height,
                                 window,
                                 cx.listener(move |this, event: &ScrollEvent, window, cx| {
                                     if this.notifications.scroll(
-                                        height,
+                                        list_height,
                                         event.delta,
                                         window.line_height(),
                                     ) {
@@ -1393,11 +1380,9 @@ impl Notch {
                                     });
                                 },
                             )
-                            .opacity(if closing.is_some() {
-                                player_opacity
-                            } else {
-                                1.0
-                            }),
+                            .w(px(EXPANDED_SIZE.0))
+                            .flex_none()
+                            .opacity(player_opacity),
                     )
                 },
             )
