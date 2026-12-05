@@ -75,6 +75,11 @@ struct ClosingPanel {
     calendar: Option<Calendar>,
 }
 
+struct ShownPreview {
+    toast: Toast,
+    size: Size<Pixels>,
+}
+
 pub struct Notch {
     pub width: f32,
     pub height: f32,
@@ -98,6 +103,7 @@ pub struct Notch {
     _volume_watch: Task<()>,
     _notification_watch: Option<Task<()>>,
     preview_timeout: Option<Task<()>>,
+    shown_preview: Option<ShownPreview>,
     opening_notification: bool,
 
     clock: Entity<Clock>,
@@ -299,6 +305,7 @@ impl Notch {
             _volume_watch: volume_watch,
             _notification_watch: notification_watch,
             preview_timeout: None,
+            shown_preview: None,
             opening_notification: false,
 
             clock,
@@ -729,8 +736,9 @@ impl Notch {
 
     fn sync_notification_artwork(&mut self, toasts: &[Toast], cx: &mut Context<Self>) {
         let keys: HashSet<_> = toasts.iter().map(|toast| toast.key).collect();
+        let preview_key = self.shown_preview.as_ref().map(|preview| preview.toast.key);
         self.notifications.artwork.retain(|key, image| {
-            if keys.contains(key) {
+            if preview_key == Some(*key) || keys.contains(key) {
                 return true;
             }
             if let Some(image) = image.take() {
@@ -790,8 +798,12 @@ impl Notch {
         >,
         cx: &mut Context<Self>,
     ) {
+        let preview_app = self
+            .shown_preview
+            .as_ref()
+            .map(|preview| &preview.toast.app_id);
         self.notifications.icons.retain(|id, icon| {
-            if apps.contains_key(id) {
+            if preview_app == Some(id) || apps.contains_key(id) {
                 return true;
             }
             if let Some(image) = icon.take() {
@@ -1062,6 +1074,22 @@ impl Notch {
         }
         let bounds = self.visible_bounds();
         let width = f32::from(bounds.size.width);
+        // Keep the last preview layout while the shell shrinks around it.
+        let closing_preview = matches!(self.mode, Mode::Compact | Mode::Collapsed)
+            && self.animation.is_some()
+            && standalone_reminder.is_none()
+            && volume_hud.is_none();
+        if !closing_preview {
+            self.shown_preview = None;
+        }
+        let preview_shrink_progress = self
+            .animation
+            .as_ref()
+            .filter(|_| self.shown_preview.is_some())
+            .map_or(1.0, |animation| animation.progress(now));
+        // Stagger the fades so the preview text and clock only overlap briefly.
+        let preview_opacity = (1.0 - preview_shrink_progress / 0.6).max(0.0);
+        let clock_opacity = ((preview_shrink_progress - 0.4) / 0.6).clamp(0.0, 1.0);
 
         let expansion = ((self.width - self.compact_size.0)
             / (EXPANDED_SIZE.0 - self.compact_size.0))
@@ -1082,7 +1110,7 @@ impl Notch {
             expansion
         };
 
-        let date_opacity = if volume_hud.is_some() {
+        let date_opacity = if volume_hud.is_some() || self.shown_preview.is_some() {
             0.0
         } else {
             ((expansion - 0.25) / 0.75).clamp(0.0, 1.0)
@@ -1158,30 +1186,36 @@ impl Notch {
         if let Mode::Preview(key) = self.mode
             && let Some(toast) = self.notifications.find(key)
         {
+            self.shown_preview = Some(ShownPreview {
+                toast: toast.clone(),
+                size: bounds.size,
+            });
             let view = cx.weak_entity();
             return notch.child(
                 self.notifications
-                    .preview(toast, move |key, cx| {
-                        let _ = view.update(cx, |notch, cx| notch.dismiss_notification(key, cx));
-                    })
+                    .preview(
+                        toast,
+                        Some(move |key, cx: &mut App| {
+                            let _ =
+                                view.update(cx, |notch, cx| notch.dismiss_notification(key, cx));
+                        }),
+                    )
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_notifications(cx))),
             );
         }
 
+        let header_opacity = if self.height < self.compact_size.1 && !pomodoro_prompt {
+            ((self.height - COLLAPSED_SIZE.1) / (self.compact_size.1 - COLLAPSED_SIZE.1))
+                .clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
         let header = div()
             .h(px(self.compact_size.1))
             .flex_none()
             .flex()
             .items_center()
-            .when(
-                self.height < self.compact_size.1 && !pomodoro_prompt,
-                |header| {
-                    let opacity = ((self.height - COLLAPSED_SIZE.1)
-                        / (self.compact_size.1 - COLLAPSED_SIZE.1))
-                        .clamp(0.0, 1.0);
-                    header.opacity(opacity)
-                },
-            );
+            .opacity(header_opacity * clock_opacity);
         let header = if let Some((reminder, _)) = self.prayer_banner {
             header.child(prayer_times::reminder_banner(reminder))
         } else if let Some(volume) = volume {
@@ -1428,5 +1462,22 @@ impl Notch {
                         .occlude(),
                 )
             })
+            .when_some(
+                self.shown_preview
+                    .as_ref()
+                    .filter(|_| preview_opacity > 0.0),
+                |notch, preview| {
+                    notch.child(
+                        self.notifications
+                            .preview(&preview.toast, None::<fn(ToastKey, &mut App)>)
+                            .absolute()
+                            .top(px(0.0))
+                            .left((bounds.size.width - preview.size.width) / 2.0)
+                            .w(preview.size.width)
+                            .h(preview.size.height)
+                            .opacity(preview_opacity),
+                    )
+                },
+            )
     }
 }

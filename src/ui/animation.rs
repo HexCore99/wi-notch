@@ -69,12 +69,19 @@ impl SizeAnimation {
         }
     }
 
-    pub(super) fn sample(&self, now: Instant) -> (f32, f32, bool) {
+    pub(super) fn progress(&self, now: Instant) -> f32 {
         let elapsed = now.saturating_duration_since(self.start_time);
         if elapsed >= self.duration {
+            return 1.0;
+        }
+        smoothstep(elapsed.as_secs_f32() / self.duration.as_secs_f32())
+    }
+
+    pub(super) fn sample(&self, now: Instant) -> (f32, f32, bool) {
+        let progress = self.progress(now);
+        if progress >= 1.0 {
             return (self.to.0, self.to.1, true);
         }
-        let progress = smoothstep(elapsed.as_secs_f32() / self.duration.as_secs_f32());
         let width = self.from.0 + (self.to.0 - self.from.0) * progress;
         let height = self.from.1 + (self.to.1 - self.from.1) * progress;
         (width, height, false)

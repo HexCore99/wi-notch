@@ -365,7 +365,7 @@ impl Notifications {
     pub fn preview(
         &self,
         toast: &Toast,
-        dismiss: impl Fn(ToastKey, &mut App) + 'static,
+        dismiss: Option<impl Fn(ToastKey, &mut App) + 'static>,
     ) -> Stateful<Div> {
         let key = toast.key;
         div()
@@ -377,7 +377,7 @@ impl Notifications {
             .flex()
             .items_center()
             .gap(px(10.0))
-            .cursor_pointer()
+            .when(dismiss.is_some(), |preview| preview.cursor_pointer())
             .child(
                 div()
                     .relative()
@@ -404,7 +404,9 @@ impl Notifications {
                     .text_color(rgb(0x9b9b9b))
                     .child("now"),
             )
-            .child(dismiss_button(move |cx| dismiss(key, cx)))
+            .child(dismiss_button(
+                dismiss.map(|dismiss| move |cx: &mut App| dismiss(key, cx)),
+            ))
     }
 
     fn row(
@@ -432,7 +434,7 @@ impl Notifications {
             .child(self.icon_tile(toast, Some(app_accent(toast))))
             .child(message(toast, self.error_message(key), 2))
             .children(self.artwork_thumbnail(key))
-            .child(dismiss_button(move |cx| dismiss(key, cx)))
+            .child(dismiss_button(Some(move |cx: &mut App| dismiss(key, cx))))
             .when(!toast.app_id.is_empty(), |row| {
                 row.cursor_pointer()
                     .hover(|style| style.bg(rgb(0x262626)))
@@ -490,7 +492,7 @@ impl Notifications {
     }
 }
 
-fn dismiss_button(dismiss: impl Fn(&mut App) + 'static) -> Stateful<Div> {
+fn dismiss_button(dismiss: Option<impl Fn(&mut App) + 'static>) -> Stateful<Div> {
     div()
         .id("dismiss-notification")
         .absolute()
@@ -501,14 +503,17 @@ fn dismiss_button(dismiss: impl Fn(&mut App) + 'static) -> Stateful<Div> {
         .items_center()
         .justify_center()
         .rounded_md()
-        .cursor_pointer()
         .text_size(px(17.0))
         .text_color(rgb(0xcccccc))
-        .hover(|style| style.bg(rgb(0x3a3a3a)).text_color(rgb(0xffffff)))
         .child("×")
-        .on_click(move |_, _, cx| {
-            cx.stop_propagation();
-            dismiss(cx);
+        .when_some(dismiss, |button, dismiss| {
+            button
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(0x3a3a3a)).text_color(rgb(0xffffff)))
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    dismiss(cx);
+                })
         })
 }
 
