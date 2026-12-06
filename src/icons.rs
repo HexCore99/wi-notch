@@ -9,10 +9,13 @@ pub(crate) struct Icons;
 impl AssetSource for Icons {
     fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
         let bytes: &[u8] = match path {
+            "chevron-down.svg" => include_bytes!("../assets/icons/chevron-down.svg"),
             "circle-half.svg" => include_bytes!("../assets/icons/circle-half.svg"),
             "display-fill.svg" => include_bytes!("../assets/icons/display-fill.svg"),
+            "list-bullets.svg" => include_bytes!("../assets/icons/list-bullets.svg"),
             "tomato.svg" => include_bytes!("../assets/icons/tomato.svg"),
             "tomato-leaves.svg" => include_bytes!("../assets/icons/tomato-leaves.svg"),
+            "x.svg" => include_bytes!("../assets/icons/x.svg"),
             _ => return Ok(None),
         };
         Ok(Some(Cow::Borrowed(bytes)))

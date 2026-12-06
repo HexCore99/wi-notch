@@ -451,10 +451,10 @@ impl Notch {
             .flex_none()
             .w(px(116.0))
             .h(px(PICKER_HEIGHT))
-            .px(px(6.0))
+            .px(px(7.0))
             .flex()
             .items_center()
-            .gap(px(4.0))
+            .gap(px(5.0))
             .rounded_md()
             .border_1()
             .border_color(rgb(0x45424c))
@@ -462,7 +462,8 @@ impl Notch {
             .hover(|button| button.bg(rgb(0x302e35)))
             .cursor_pointer()
             .text_size(px(13.0))
-            .child(div().text_size(px(11.0)).text_color(rgb(MUTED)).child("☷"))
+            .line_height(px(16.0))
+            .child(picker_icon("list-bullets.svg"))
             .child(
                 div()
                     .flex_1()
@@ -470,7 +471,7 @@ impl Notch {
                     .truncate()
                     .children(selected.cloned()),
             )
-            .child(div().text_color(rgb(MUTED)).child("⌄"))
+            .child(picker_icon("chevron-down.svg"))
             .on_click(cx.listener(|notch, _, _, cx| {
                 notch.pomodoro.menu_open = true;
                 cx.notify();
@@ -486,7 +487,7 @@ impl Notch {
             .top(px(-5.0))
             .right(px(0.0))
             .w(px(136.0))
-            .h(px(116.0))
+            .h(px(123.0))
             .flex()
             .flex_col()
             .rounded_md()
@@ -496,6 +497,7 @@ impl Notch {
             .border_1()
             .border_color(rgb(0x45424c))
             .text_size(px(13.0))
+            .line_height(px(16.0))
             .on_mouse_down_out(cx.listener(|notch, _, _, cx| notch.close_pomodoro_menu(cx)))
             .child(
                 div()
@@ -508,7 +510,14 @@ impl Notch {
                     .pr(px(3.0))
                     .border_b_1()
                     .border_color(rgb(0x45424c))
-                    .child("Sessions")
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(picker_icon("list-bullets.svg"))
+                            .child("Sessions"),
+                    )
                     .child(
                         div()
                             .id("close-pomodoro-picker")
@@ -517,11 +526,9 @@ impl Notch {
                             .items_center()
                             .justify_center()
                             .rounded_sm()
-                            .text_size(px(16.0))
-                            .text_color(rgb(MUTED))
                             .cursor_pointer()
                             .hover(|button| button.bg(rgb(0x36343c)))
-                            .child("×")
+                            .child(picker_icon("x.svg"))
                             .on_click(cx.listener(|notch, _, _, cx| {
                                 notch.close_pomodoro_menu(cx);
                             })),
@@ -584,6 +591,14 @@ fn secondary_button(id: &'static str, enabled: bool) -> Stateful<Div> {
                 .hover(|style| style.bg(rgb(0x36343c)))
         })
         .when(!enabled, |button| button.opacity(0.45))
+}
+
+fn picker_icon(path: &'static str) -> Svg {
+    svg()
+        .path(path)
+        .size(px(12.0))
+        .flex_none()
+        .text_color(rgb(MUTED))
 }
 
 fn picker_row(id: impl Into<ElementId>, label: &str) -> Stateful<Div> {
