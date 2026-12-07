@@ -75,12 +75,62 @@ pub enum Corners {
     Square,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AlertSound {
+    Notification,
+    Prayer,
+    Pomodoro,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct NotificationSounds {
+    notification: SoundSetting,
+    prayer: SoundSetting,
+    pomodoro: SoundSetting,
+}
+
+impl NotificationSounds {
+    pub fn get(&self, sound: AlertSound) -> &SoundSetting {
+        match sound {
+            AlertSound::Notification => &self.notification,
+            AlertSound::Prayer => &self.prayer,
+            AlertSound::Pomodoro => &self.pomodoro,
+        }
+    }
+
+    pub fn get_mut(&mut self, sound: AlertSound) -> &mut SoundSetting {
+        match sound {
+            AlertSound::Notification => &mut self.notification,
+            AlertSound::Prayer => &mut self.prayer,
+            AlertSound::Pomodoro => &mut self.pomodoro,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct SoundSetting {
+    pub enabled: bool,
+    pub custom_file: Option<PathBuf>,
+}
+
+impl Default for SoundSetting {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            custom_file: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct AppearanceSettings {
     pub background: Background,
     pub corners: Corners,
     pub animation: AnimationSettings,
+    pub notification_sounds: NotificationSounds,
     pub top_gap: u32,
     pub offset: u32,
     pub monitor: Option<String>,
@@ -100,6 +150,7 @@ impl Default for AppearanceSettings {
             background: Background::Black,
             corners: Corners::Rounded,
             animation: AnimationSettings::default(),
+            notification_sounds: NotificationSounds::default(),
             top_gap: 0,
             offset: 5,
             monitor: None,
@@ -185,6 +236,7 @@ mod tests {
             background: Background::Black,
             corners: Corners::Rounded,
             animation: AnimationSettings::default(),
+            notification_sounds: NotificationSounds::default(),
             top_gap: 0,
             offset: 5,
             monitor: None,
@@ -216,6 +268,15 @@ mod tests {
         assert_eq!(settings.background, Background::Charcoal);
         assert_eq!(settings.corners, Corners::Square);
         assert_eq!(settings.animation, AnimationSettings::default());
+        for sound in [
+            AlertSound::Notification,
+            AlertSound::Prayer,
+            AlertSound::Pomodoro,
+        ] {
+            let sound = settings.notification_sounds.get(sound);
+            assert!(sound.enabled);
+            assert!(sound.custom_file.is_none());
+        }
         assert_eq!(settings.top_gap, 0);
         assert_eq!(settings.offset, 5);
         assert_eq!(settings.monitor, None);
@@ -269,6 +330,17 @@ mod tests {
             animation: AnimationSettings {
                 expand_ms: 400,
                 shrink_ms: 850,
+            },
+            notification_sounds: NotificationSounds {
+                notification: SoundSetting {
+                    enabled: false,
+                    custom_file: Some(PathBuf::from(r"C:\Sounds\message.wav")),
+                },
+                prayer: SoundSetting {
+                    enabled: true,
+                    custom_file: Some(PathBuf::from(r"C:\Sounds\prayer.wav")),
+                },
+                ..Default::default()
             },
             top_gap: 125,
             offset: 15,

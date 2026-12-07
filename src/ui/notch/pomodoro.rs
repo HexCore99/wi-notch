@@ -7,8 +7,9 @@ use gpui::{prelude::*, *};
 
 use super::{Mode, Notch, PAGE_BODY_WIDTH, Page, SettingsPage};
 use crate::{
+    appearance::AlertSound,
     icons::{TOMATO_RED, tomato},
-    windows::audio::{AlertSound, play_alert_sound},
+    windows::audio::play_alert_sound,
 };
 
 pub(super) const PROMPT_HEIGHT: f32 = 38.0;
@@ -176,14 +177,23 @@ impl Notch {
         if matches!(self.mode, Mode::Preview(_)) {
             self.set_mode(self.hover_mode(), cx);
         }
-        play_alert_sound(AlertSound::Pomodoro);
+        play_alert_sound(
+            AlertSound::Pomodoro,
+            &self.appearance.read(cx).notification_sounds,
+        );
         self.sync_pomodoro_reminder(cx);
         self.sync_idle_policy(cx);
         cx.notify();
     }
 
     fn should_repeat_pomodoro_sound(&self, cx: &App) -> bool {
-        self.pomodoro.awaiting_choice() && self.appearance.read(cx).pomodoro_repeat_sound
+        let settings = self.appearance.read(cx);
+        self.pomodoro.awaiting_choice()
+            && settings.pomodoro_repeat_sound
+            && settings
+                .notification_sounds
+                .get(AlertSound::Pomodoro)
+                .enabled
     }
 
     pub(super) fn sync_pomodoro_reminder(&mut self, cx: &mut Context<Self>) {
@@ -202,7 +212,10 @@ impl Notch {
                         if !notch.should_repeat_pomodoro_sound(cx) {
                             return false;
                         }
-                        play_alert_sound(AlertSound::Pomodoro);
+                        play_alert_sound(
+                            AlertSound::Pomodoro,
+                            &notch.appearance.read(cx).notification_sounds,
+                        );
                         true
                     }),
                     Ok(true)

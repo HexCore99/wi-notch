@@ -1,11 +1,15 @@
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::{
+    os::windows::ffi::OsStrExt,
+    path::Path,
+    sync::atomic::{AtomicU8, Ordering},
+};
 
 use ::windows::Win32::{
     Foundation::{LPARAM, LRESULT, WPARAM},
     Media::Audio::{
         Endpoints::{IAudioEndpointVolume, IAudioMeterInformation},
-        IMMDeviceEnumerator, MMDeviceEnumerator, PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT,
-        SND_NOSTOP, SND_SYSTEM, eMultimedia, eRender,
+        IMMDeviceEnumerator, MMDeviceEnumerator, PlaySoundW, SND_ASYNC, SND_FILENAME, SND_FLAGS,
+        SND_MEMORY, SND_NODEFAULT, SND_NOSTOP, SND_SYSTEM, eMultimedia, eRender,
     },
     System::{
         Com::{
@@ -24,6 +28,8 @@ use ::windows::Win32::{
 };
 use ::windows::core::PCWSTR;
 
+use crate::appearance::{AlertSound, NotificationSounds};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Volume {
     pub percent: u8,
@@ -40,28 +46,46 @@ const VOLUME_UP: u8 = 1;
 const VOLUME_DOWN: u8 = 2;
 static PRESSED_VOLUME_KEYS: AtomicU8 = AtomicU8::new(0);
 
-pub enum AlertSound {
-    Notification,
-    Prayer,
-    Pomodoro,
+const SOUND_FLAGS: SND_FLAGS = SND_FLAGS(SND_ASYNC.0 | SND_NODEFAULT.0 | SND_SYSTEM.0);
+
+pub fn play_alert_sound(sound: AlertSound, settings: &NotificationSounds) {
+    let setting = settings.get(sound);
+    if !setting.enabled {
+        return;
+    }
+    let mut flags = SOUND_FLAGS;
+    if sound == AlertSound::Notification {
+        flags |= SND_NOSTOP;
+    }
+    if !setting
+        .custom_file
+        .as_deref()
+        .is_some_and(|path| play_sound_file(path, flags))
+    {
+        play_builtin_sound(sound, flags);
+    }
 }
 
-pub fn play_alert_sound(sound: AlertSound) {
+pub fn preview_alert_sound(sound: AlertSound, settings: &NotificationSounds) -> bool {
+    match settings.get(sound).custom_file.as_deref() {
+        Some(path) => play_sound_file(path, SOUND_FLAGS),
+        None => play_builtin_sound(sound, SOUND_FLAGS),
+    }
+}
+
+fn play_sound_file(path: &Path, flags: SND_FLAGS) -> bool {
+    let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    unsafe { PlaySoundW(PCWSTR(path.as_ptr()), None, flags | SND_FILENAME).as_bool() }
+}
+
+fn play_builtin_sound(sound: AlertSound, flags: SND_FLAGS) -> bool {
     // The embedded bytes stay valid for the duration of asynchronous playback.
     let wav: &'static [u8] = match sound {
         AlertSound::Notification => include_bytes!("../../assets/sounds/notification.wav"),
         AlertSound::Prayer => include_bytes!("../../assets/sounds/prayer.wav"),
         AlertSound::Pomodoro => include_bytes!("../../assets/sounds/pomodoro.wav"),
     };
-    let flags = SND_MEMORY | SND_ASYNC | SND_NODEFAULT | SND_SYSTEM;
-    let flags = if matches!(sound, AlertSound::Notification) {
-        flags | SND_NOSTOP
-    } else {
-        flags
-    };
-    unsafe {
-        let _ = PlaySoundW(PCWSTR(wav.as_ptr().cast()), None, flags);
-    }
+    unsafe { PlaySoundW(PCWSTR(wav.as_ptr().cast()), None, flags | SND_MEMORY).as_bool() }
 }
 
 #[derive(Default)]

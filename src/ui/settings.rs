@@ -2,6 +2,7 @@ mod animation;
 mod appearance;
 mod display;
 mod general;
+mod notifications;
 mod pomodoro;
 mod prayer;
 mod text_input;
@@ -11,6 +12,7 @@ use appearance::AppearancePage;
 use display::DisplayPage;
 use general::GeneralPage;
 use gpui::{prelude::*, *};
+use notifications::NotificationsPage;
 use pomodoro::PomodoroPage;
 use prayer::PrayerPage;
 
@@ -28,6 +30,7 @@ pub(super) enum Page {
     Appearance,
     Animation,
     Display,
+    Notifications,
     PrayerTimes,
     Pomodoro,
 }
@@ -39,6 +42,7 @@ impl Page {
             Self::Appearance => "Appearance",
             Self::Animation => "Animation",
             Self::Display => "Display",
+            Self::Notifications => "Notifications",
             Self::PrayerTimes => "Prayer Times",
             Self::Pomodoro => "Pomodoro",
         }
@@ -51,6 +55,7 @@ pub struct SettingsView {
     appearance_page: Entity<AppearancePage>,
     animation_page: Entity<AnimationPage>,
     display_page: Entity<DisplayPage>,
+    notifications_page: Entity<NotificationsPage>,
     prayer_page: Entity<PrayerPage>,
     pomodoro_page: Entity<PomodoroPage>,
 }
@@ -83,6 +88,7 @@ impl SettingsView {
                     appearance_page: cx.new(|_| AppearancePage::new(appearance.clone())),
                     animation_page: cx.new(|_| AnimationPage::new(appearance.clone())),
                     display_page: cx.new(|_| DisplayPage::new(appearance.clone())),
+                    notifications_page: cx.new(|_| NotificationsPage::new(appearance.clone())),
                     prayer_page: cx.new(|cx| PrayerPage::new(appearance.clone(), cx)),
                     pomodoro_page: cx.new(|cx| PomodoroPage::new(appearance, cx)),
                 })
@@ -117,6 +123,14 @@ impl SettingsView {
                 rgb(0x316e68),
             ),
             Page::Display => (sidebar_icon("display-fill.svg"), rgb(0x5454d4)),
+            Page::Notifications => (
+                div()
+                    .font_family("Segoe UI Symbol")
+                    .text_size(px(12.0))
+                    .child("🔔")
+                    .into_any_element(),
+                rgb(0x785534),
+            ),
             Page::PrayerTimes => (
                 div()
                     .font_family("Segoe UI Symbol")
@@ -165,6 +179,7 @@ impl Render for SettingsView {
             Page::Appearance => self.appearance_page.clone().into_any_element(),
             Page::Animation => self.animation_page.clone().into_any_element(),
             Page::Display => self.display_page.clone().into_any_element(),
+            Page::Notifications => self.notifications_page.clone().into_any_element(),
             Page::PrayerTimes => self.prayer_page.clone().into_any_element(),
             Page::Pomodoro => self.pomodoro_page.clone().into_any_element(),
         };
@@ -201,6 +216,7 @@ impl Render for SettingsView {
                     .child(self.sidebar_item(Page::Appearance, cx))
                     .child(self.sidebar_item(Page::Animation, cx))
                     .child(self.sidebar_item(Page::Display, cx))
+                    .child(self.sidebar_item(Page::Notifications, cx))
                     .child(self.sidebar_item(Page::PrayerTimes, cx))
                     .child(self.sidebar_item(Page::Pomodoro, cx)),
             )
