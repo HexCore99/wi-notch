@@ -111,7 +111,7 @@ impl Timer {
                 if self.phase == Phase::Focus {
                     self.state = State::Ready;
                 } else {
-                    self.advance_from_break();
+                    self.phase = Phase::Focus;
                     self.state = State::Running(now + self.phase.duration());
                 }
             }
@@ -130,6 +130,8 @@ impl Timer {
             Phase::Focus => {
                 self.completed_rounds += 1;
                 self.phase = if self.completed_rounds == ROUNDS {
+                    self.completed_rounds = 0;
+                    self.completed_short_breaks.fill(false);
                     Phase::LongBreak
                 } else {
                     Phase::ShortBreak
@@ -137,20 +139,12 @@ impl Timer {
             }
             Phase::ShortBreak => {
                 self.completed_short_breaks[usize::from(self.completed_rounds - 1)] = true;
-                self.advance_from_break();
+                self.phase = Phase::Focus;
             }
-            Phase::LongBreak => self.advance_from_break(),
+            Phase::LongBreak => self.phase = Phase::Focus,
         }
         self.state = State::AwaitingChoice;
         true
-    }
-
-    fn advance_from_break(&mut self) {
-        if self.phase == Phase::LongBreak {
-            self.completed_rounds = 0;
-            self.completed_short_breaks.fill(false);
-        }
-        self.phase = Phase::Focus;
     }
 }
 
@@ -818,12 +812,17 @@ mod tests {
             now += Duration::from_secs(25 * 60);
             assert!(!timer.finish_if_due(now - Duration::from_millis(1)));
             assert!(timer.finish_if_due(now));
-            assert_eq!(timer.round(), round);
             assert_eq!(timer.state, State::AwaitingChoice);
             assert!(!timer.finish_if_due(now + Duration::from_secs(3600)));
             let expected_break = if round == ROUNDS {
+                assert_eq!(timer.completed_rounds, 0);
+                assert_eq!(timer.round(), 0);
+                for after_round in 1..ROUNDS {
+                    assert_eq!(timer.break_progress(after_round, now), 0.0);
+                }
                 Phase::LongBreak
             } else {
+                assert_eq!(timer.round(), round);
                 Phase::ShortBreak
             };
             assert_eq!(timer.phase, expected_break);
@@ -832,6 +831,13 @@ mod tests {
                 if round == ROUNDS { "15:00" } else { "05:00" }
             );
             timer.apply(Action::Toggle, now);
+            if expected_break == Phase::LongBreak {
+                let halfway = now + Phase::LongBreak.duration() / 2;
+                assert_eq!(timer.round(), 0);
+                for after_round in 1..ROUNDS {
+                    assert_eq!(timer.break_progress(after_round, halfway), 0.0);
+                }
+            }
             now += expected_break.duration();
             assert!(timer.finish_if_due(now));
             assert_eq!(timer.phase, Phase::Focus);
