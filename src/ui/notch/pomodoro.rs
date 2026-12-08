@@ -16,6 +16,7 @@ pub(super) const PROMPT_HEIGHT: f32 = 38.0;
 const REMINDER_INTERVAL: Duration = Duration::from_secs(30);
 const ROUNDS: u8 = 4;
 const PURPLE: u32 = 0xcf8fec;
+const BREAK_GREEN: u32 = 0x83eea4;
 const MUTED: u32 = 0xa7a2ae;
 const CONTROL: u32 = 0x222126;
 const RING_SIZE: f32 = 112.0;
@@ -62,6 +63,7 @@ struct Timer {
     phase: Phase,
     state: State,
     completed_rounds: u8,
+    completed_short_breaks: [bool; (ROUNDS - 1) as usize],
 }
 
 impl Timer {
@@ -83,6 +85,16 @@ impl Timer {
         match self.phase {
             Phase::Focus => self.completed_rounds + 1,
             _ => self.completed_rounds,
+        }
+    }
+
+    fn break_progress(&self, after_round: u8, now: Instant) -> f32 {
+        if self.completed_short_breaks[usize::from(after_round - 1)] {
+            1.0
+        } else if self.phase == Phase::ShortBreak && after_round == self.round() {
+            self.progress(now)
+        } else {
+            0.0
         }
     }
 
@@ -123,7 +135,11 @@ impl Timer {
                     Phase::ShortBreak
                 };
             }
-            Phase::ShortBreak | Phase::LongBreak => self.advance_from_break(),
+            Phase::ShortBreak => {
+                self.completed_short_breaks[usize::from(self.completed_rounds - 1)] = true;
+                self.advance_from_break();
+            }
+            Phase::LongBreak => self.advance_from_break(),
         }
         self.state = State::AwaitingChoice;
         true
@@ -132,6 +148,7 @@ impl Timer {
     fn advance_from_break(&mut self) {
         if self.phase == Phase::LongBreak {
             self.completed_rounds = 0;
+            self.completed_short_breaks.fill(false);
         }
         self.phase = Phase::Focus;
     }
@@ -390,21 +407,7 @@ impl Notch {
                                     .flex()
                                     .items_center()
                                     .gap(px(5.0))
-                                    .children((1..=ROUNDS).map(|round| {
-                                        let color = if round <= timer.completed_rounds {
-                                            0x8e60a8
-                                        } else if round == timer.round() {
-                                            PURPLE
-                                        } else {
-                                            0x68656d
-                                        };
-                                        div()
-                                            .size(px(8.0))
-                                            .rounded_full()
-                                            .border_1()
-                                            .border_color(rgb(color))
-                                            .when(round <= timer.round(), |dot| dot.bg(rgb(color)))
-                                    }))
+                                    .child(focus_rounds(timer, now))
                                     .child(self.pomodoro_picker_toggle(cx)),
                             )
                             .child(
@@ -460,9 +463,8 @@ impl Notch {
         let selected = self.pomodoro.label.as_ref().or_else(|| names.first());
         div()
             .id("pomodoro-picker-toggle")
-            .ml_auto()
-            .flex_none()
-            .w(px(116.0))
+            .flex_1()
+            .min_w(px(0.0))
             .h(px(PICKER_HEIGHT))
             .px(px(7.0))
             .flex()
@@ -627,6 +629,70 @@ fn picker_row(id: impl Into<ElementId>, label: &str) -> Stateful<Div> {
         .child(div().min_w(px(0.0)).truncate().child(label.to_owned()))
 }
 
+fn focus_rounds(timer: &Timer, now: Instant) -> Div {
+    let mut row = div().flex().flex_none().items_center().gap(px(1.0));
+    for round in 1..=ROUNDS {
+        let complete = round <= timer.completed_rounds;
+        let color = if complete {
+            0x8e60a8
+        } else if round == timer.round() {
+            PURPLE
+        } else {
+            0x68656d
+        };
+        row = row.child(
+            div()
+                .size(px(8.0))
+                .rounded_full()
+                .border_1()
+                .border_color(rgb(color))
+                .when(complete, |dot| dot.bg(rgb(color))),
+        );
+        if round < ROUNDS {
+            row = row.child(break_connector(timer.break_progress(round, now)));
+        }
+    }
+    row
+}
+
+fn break_connector(progress: f32) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, (), window, _| {
+            let at = |x, y| bounds.origin + point(px(x), px(y));
+            let mut connector = PathBuilder::fill();
+            connector.move_to(at(0.0, 0.0));
+            connector.curve_to(at(10.0, 0.0), at(5.0, 3.5));
+            connector.line_to(at(10.0, 6.0));
+            connector.curve_to(at(0.0, 6.0), at(5.0, 2.5));
+            connector.close();
+            if let Ok(path) = connector.build() {
+                if progress >= 1.0 {
+                    window.paint_path(path, rgb(BREAK_GREEN));
+                } else if progress > 0.0 {
+                    window.paint_path(path.clone(), rgb(0x68656d));
+                    let fill_bounds = Bounds::new(
+                        bounds.origin,
+                        size(bounds.size.width * progress, bounds.size.height),
+                    );
+                    window.with_content_mask(
+                        Some(ContentMask {
+                            bounds: fill_bounds,
+                        }),
+                        |window| {
+                            window.paint_path(path, rgb(BREAK_GREEN));
+                        },
+                    );
+                } else {
+                    window.paint_path(path, rgb(0x68656d));
+                }
+            }
+        },
+    )
+    .w(px(10.0))
+    .h(px(6.0))
+}
+
 fn progress_ring(progress: f32, stroke: Pixels, marker_size: Pixels) -> impl IntoElement {
     div()
         .absolute()
@@ -710,6 +776,38 @@ mod tests {
     }
 
     #[test]
+    fn short_break_progress_pauses_and_stays_filled_after_completion() {
+        let start = Instant::now();
+        let mut timer = Timer::default();
+        timer.apply(Action::Toggle, start);
+        let break_start = start + Phase::Focus.duration();
+        assert!(timer.finish_if_due(break_start));
+        assert_eq!(timer.break_progress(1, break_start), 0.0);
+
+        timer.apply(Action::Toggle, break_start);
+        let halfway = break_start + Phase::ShortBreak.duration() / 2;
+        assert_eq!(timer.break_progress(1, halfway), 0.5);
+        assert_eq!(timer.break_progress(2, halfway), 0.0);
+        timer.apply(Action::Toggle, halfway);
+        let resumed = halfway + Duration::from_secs(60);
+        assert_eq!(timer.break_progress(1, resumed), 0.5);
+        timer.apply(Action::Toggle, resumed);
+        let break_end = resumed + Phase::ShortBreak.duration() / 2;
+        assert!(timer.finish_if_due(break_end));
+        assert_eq!(timer.break_progress(1, break_end), 1.0);
+        assert_eq!(timer.completed_rounds, 1);
+
+        timer.apply(Action::Toggle, break_end);
+        let focus_end = break_end + Phase::Focus.duration();
+        assert!(!timer.finish_if_due(focus_end - Duration::from_millis(1)));
+        assert_eq!(timer.completed_rounds, 1);
+        assert!(timer.finish_if_due(focus_end));
+        assert_eq!(timer.completed_rounds, 2);
+        assert_eq!(timer.break_progress(1, focus_end), 1.0);
+        assert_eq!(timer.break_progress(2, focus_end), 0.0);
+    }
+
+    #[test]
     fn phases_advance_once_and_each_waits_for_start() {
         let mut now = Instant::now();
         let mut timer = Timer::default();
@@ -739,8 +837,16 @@ mod tests {
             assert_eq!(timer.phase, Phase::Focus);
             assert_eq!(timer.state, State::AwaitingChoice);
             assert_eq!(countdown(timer.remaining(now)), "25:00");
+            if expected_break == Phase::ShortBreak {
+                for completed in 1..=round {
+                    assert_eq!(timer.break_progress(completed, now), 1.0);
+                }
+            }
         }
         assert_eq!(timer.round(), 1);
+        for round in 1..ROUNDS {
+            assert_eq!(timer.break_progress(round, now), 0.0);
+        }
     }
 
     #[test]
@@ -749,6 +855,7 @@ mod tests {
             let start = Instant::now();
             let mut timer = Timer {
                 completed_rounds,
+                completed_short_breaks: [completed_rounds == ROUNDS - 1; (ROUNDS - 1) as usize],
                 ..Timer::default()
             };
             timer.apply(Action::Toggle, start);
@@ -759,6 +866,9 @@ mod tests {
             timer.apply(Action::SkipPrompt, skipped);
             assert_eq!(timer.phase, Phase::Focus);
             assert_eq!(timer.round(), next_round);
+            for round in 1..ROUNDS {
+                assert_eq!(timer.break_progress(round, skipped), 0.0);
+            }
             assert_eq!(
                 timer.state,
                 State::Running(skipped + Phase::Focus.duration())
@@ -803,16 +913,20 @@ mod tests {
         assert_eq!(timer.state, State::Ready);
         timer.apply(Action::Toggle, break_start);
         let later = break_start + Duration::from_secs(10);
+        assert!(timer.break_progress(1, later) > 0.0);
         timer.apply(Action::Reset, later);
         assert_eq!(timer.state, State::Ready);
         assert_eq!(timer.phase, Phase::ShortBreak);
         assert_eq!(countdown(timer.remaining(later)), "05:00");
+        assert_eq!(timer.break_progress(1, later), 0.0);
         timer.apply(Action::Toggle, later);
         let break_end = later + Phase::ShortBreak.duration();
         assert!(timer.finish_if_due(break_end));
+        assert_eq!(timer.break_progress(1, break_end), 1.0);
         timer.apply(Action::Stop, break_end);
         assert_eq!(timer.state, State::Idle);
         assert_eq!(timer.phase, Phase::Focus);
         assert_eq!(timer.round(), 1);
+        assert_eq!(timer.break_progress(1, break_end), 0.0);
     }
 }
