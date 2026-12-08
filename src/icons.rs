@@ -12,6 +12,7 @@ impl AssetSource for Icons {
             "chevron-down.svg" => include_bytes!("../assets/icons/chevron-down.svg"),
             "circle-half.svg" => include_bytes!("../assets/icons/circle-half.svg"),
             "display-fill.svg" => include_bytes!("../assets/icons/display-fill.svg"),
+            "easing-curve.svg" => include_bytes!("../assets/icons/easing-curve.svg"),
             "list-bullets.svg" => include_bytes!("../assets/icons/list-bullets.svg"),
             "tomato.svg" => include_bytes!("../assets/icons/tomato.svg"),
             "tomato-leaves.svg" => include_bytes!("../assets/icons/tomato-leaves.svg"),

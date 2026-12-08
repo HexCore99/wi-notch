@@ -114,14 +114,7 @@ impl SettingsView {
                 rgb(0x4f7eca),
             ),
             Page::Appearance => (sidebar_icon("circle-half.svg"), rgb(0x56627a)),
-            Page::Animation => (
-                div()
-                    .font_family("Segoe UI Symbol")
-                    .text_size(px(14.0))
-                    .child("↔")
-                    .into_any_element(),
-                rgb(0x316e68),
-            ),
+            Page::Animation => (sidebar_icon("easing-curve.svg"), rgb(0x316e68)),
             Page::Display => (sidebar_icon("display-fill.svg"), rgb(0x5454d4)),
             Page::Notifications => (
                 div()
