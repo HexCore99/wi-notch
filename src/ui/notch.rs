@@ -15,7 +15,7 @@ use super::notifications::{
 use super::prayer_times;
 use super::settings::{Page as SettingsPage, SettingsView};
 use super::volume::{VOLUME_HUD_SIZE, VolumeFeedback, volume_bar};
-use crate::appearance::{AlertSound, AppearanceSettings, Corners};
+use crate::appearance::{AlertSound, AppearanceSettings, Corners, NotchPage as Page};
 use crate::notch_geometry::{COLLAPSED_SIZE, EXPANDED_SIZE};
 use crate::prayer::{PrayerReminder, PrayerReminders, Schedule, city};
 use crate::ui::clock::Clock;
@@ -37,26 +37,17 @@ const PAGE_ARROW_HEIGHT: f32 = 26.0;
 const SURFACE_WIDTH: f32 = EXPANDED_SIZE.0 + 20.0;
 pub(super) const PAGE_BODY_WIDTH: f32 = EXPANDED_SIZE.0 - PAGE_ARROW_WIDTH * 2.0;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Page {
-    Music,
-    PrayerTimes,
-    Pomodoro,
-}
-
 impl Page {
-    fn neighbor(self, direction: PageDirection) -> Self {
-        match (self, direction) {
-            (Self::Music, PageDirection::Right) | (Self::Pomodoro, PageDirection::Left) => {
-                Self::PrayerTimes
-            }
-            (Self::PrayerTimes, PageDirection::Right) | (Self::Music, PageDirection::Left) => {
-                Self::Pomodoro
-            }
-            (Self::Pomodoro, PageDirection::Right) | (Self::PrayerTimes, PageDirection::Left) => {
-                Self::Music
-            }
-        }
+    fn neighbor(self, direction: PageDirection, settings: &AppearanceSettings) -> Option<Self> {
+        let order = settings.page_order;
+        let index = order.iter().position(|page| *page == self)?;
+        let step = match direction {
+            PageDirection::Left => order.len() - 1,
+            PageDirection::Right => 1,
+        };
+        (1..order.len())
+            .map(|distance| order[(index + distance * step) % order.len()])
+            .find(|page| settings.page_visible(*page))
     }
 }
 
@@ -64,7 +55,7 @@ impl Page {
 enum Mode {
     Compact,
     Collapsed,
-    Expanded(Page),
+    Expanded(Option<Page>),
     Notifications,
     Preview(ToastKey),
 }
@@ -91,7 +82,7 @@ pub struct Notch {
     always_minimal: bool,
     idle_since: Option<Instant>,
     mode: Mode,
-    page: Page,
+    page: Option<Page>,
     target_size: (f32, f32),
     animation: Option<SizeAnimation>,
     closing_panel: Option<ClosingPanel>,
@@ -143,6 +134,23 @@ impl Notch {
                 .clear_removed_session(&settings.pomodoro_session_names);
             if !settings.sync_visualizer {
                 this.reactive_wave = ReactiveWave::default();
+            }
+            let page = this
+                .page
+                .filter(|page| settings.page_visible(*page))
+                .or_else(|| settings.visible_pages().next());
+            if this
+                .page_switch
+                .is_some_and(|(_, _, previous)| !settings.page_visible(previous))
+            {
+                this.page_switch = None;
+            }
+            if this.page != page {
+                this.page = page;
+                this.page_switch = None;
+                if matches!(this.mode, Mode::Expanded(_)) {
+                    this.set_mode(Mode::Expanded(page), cx);
+                }
             }
             this.sync_prayer_settings(cx);
             this.sync_pomodoro_reminder(cx);
@@ -265,6 +273,7 @@ impl Notch {
         });
         let settings = appearance.read(cx);
         let always_minimal = settings.always_minimal;
+        let page = settings.visible_pages().next();
         let prayer_reminders = PrayerReminders::new(
             settings.prayer_city_id,
             settings.prayer_reminders,
@@ -293,7 +302,7 @@ impl Notch {
             always_minimal,
             idle_since: None,
             mode,
-            page: Page::Music,
+            page,
             target_size: (width, height),
             animation: None,
             closing_panel: None,
@@ -349,8 +358,8 @@ impl Notch {
         if self.mode == mode {
             return;
         }
-        let music_visible = mode == Mode::Expanded(Page::Music);
-        if (self.mode == Mode::Expanded(Page::Music)) != music_visible {
+        let music_visible = mode == Mode::Expanded(Some(Page::Music));
+        if (self.mode == Mode::Expanded(Some(Page::Music))) != music_visible {
             self.music_player
                 .update(cx, |player, cx| player.set_visible(music_visible, cx));
         }
@@ -377,7 +386,7 @@ impl Notch {
         }
         self.calendar = None;
         self.sync_prayer_refresh(cx);
-        if mode != Mode::Expanded(Page::Pomodoro) {
+        if mode != Mode::Expanded(Some(Page::Pomodoro)) {
             self.close_pomodoro_menu(cx);
         }
         if !matches!(mode, Mode::Expanded(_)) && self.closing_panel.is_none() {
@@ -403,7 +412,7 @@ impl Notch {
     }
 
     fn sync_prayer_refresh(&mut self, cx: &mut Context<Self>) {
-        let needed = self.mode == Mode::Expanded(Page::PrayerTimes)
+        let needed = self.mode == Mode::Expanded(Some(Page::PrayerTimes))
             || self.appearance.read(cx).prayer_reminders.enabled();
         if needed == self.prayer_refresh.is_some() {
             return;
@@ -456,7 +465,7 @@ impl Notch {
             }
         }
 
-        if expired || self.mode == Mode::Expanded(Page::PrayerTimes) {
+        if expired || self.mode == Mode::Expanded(Some(Page::PrayerTimes)) {
             cx.notify();
         }
     }
@@ -564,11 +573,16 @@ impl Notch {
     }
 
     fn switch_page(&mut self, direction: PageDirection, cx: &mut Context<Self>) {
-        if self.page_switch.is_some() || !matches!(self.mode, Mode::Expanded(_)) {
+        if self.page_switch.is_some() {
             return;
         }
-        let previous = self.page;
-        self.page = self.page.neighbor(direction);
+        let Mode::Expanded(Some(previous)) = self.mode else {
+            return;
+        };
+        let Some(page) = previous.neighbor(direction, self.appearance.read(cx)) else {
+            return;
+        };
+        self.page = Some(page);
         self.page_switch = Some((Instant::now(), direction, previous));
         self.set_mode(Mode::Expanded(self.page), cx);
     }
@@ -871,8 +885,8 @@ impl Notch {
 
     fn open_settings(&mut self, cx: &mut Context<Self>) {
         let page = match self.mode {
-            Mode::Expanded(Page::PrayerTimes) => Some(SettingsPage::PrayerTimes),
-            Mode::Expanded(Page::Pomodoro) => Some(SettingsPage::Pomodoro),
+            Mode::Expanded(Some(Page::PrayerTimes)) => Some(SettingsPage::PrayerTimes),
+            Mode::Expanded(Some(Page::Pomodoro)) => Some(SettingsPage::Pomodoro),
             _ => None,
         };
         self.open_settings_page(page, cx);
@@ -918,6 +932,63 @@ impl Render for Notch {
             .relative()
             .size_full()
             .child(self.render_notch(window, cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AppearanceSettings, Page, PageDirection};
+
+    #[test]
+    fn page_arrows_follow_the_configured_order_and_wrap() {
+        let mut settings = AppearanceSettings::default();
+        settings.page_order = [Page::PrayerTimes, Page::Music, Page::Pomodoro];
+        assert_eq!(
+            Page::Music.neighbor(PageDirection::Left, &settings),
+            Some(Page::PrayerTimes)
+        );
+        assert_eq!(
+            Page::Music.neighbor(PageDirection::Right, &settings),
+            Some(Page::Pomodoro)
+        );
+        assert_eq!(
+            Page::PrayerTimes.neighbor(PageDirection::Left, &settings),
+            Some(Page::Pomodoro)
+        );
+        assert_eq!(
+            Page::Pomodoro.neighbor(PageDirection::Right, &settings),
+            Some(Page::PrayerTimes)
+        );
+    }
+
+    #[test]
+    fn page_arrows_skip_hidden_pages_in_both_directions() {
+        let mut settings = AppearanceSettings::default();
+        settings.toggle_page_visibility(Page::PrayerTimes);
+        assert_eq!(
+            Page::Music.neighbor(PageDirection::Right, &settings),
+            Some(Page::Pomodoro)
+        );
+        assert_eq!(
+            Page::Pomodoro.neighbor(PageDirection::Left, &settings),
+            Some(Page::Music)
+        );
+
+        settings.toggle_page_visibility(Page::Music);
+        assert_eq!(settings.visible_pages().next(), Some(Page::Pomodoro));
+        assert_eq!(
+            Page::Pomodoro.neighbor(PageDirection::Right, &settings),
+            None
+        );
+        assert_eq!(
+            Page::Pomodoro.neighbor(PageDirection::Left, &settings),
+            None
+        );
+
+        settings.toggle_page_visibility(Page::Pomodoro);
+        assert_eq!(settings.visible_pages().next(), None);
+        settings.toggle_page_visibility(Page::PrayerTimes);
+        assert_eq!(settings.visible_pages().next(), Some(Page::PrayerTimes));
     }
 }
 
@@ -975,6 +1046,7 @@ impl Notch {
         let rounded = settings.corners == Corners::Rounded;
         let sync_visualizer = settings.sync_visualizer;
         let prayer_city_id = settings.prayer_city_id;
+        let can_switch_page = settings.visible_pages().count() > 1;
         let calendar_open = self.calendar.is_some();
         let screen_height = window.display(cx).map_or(f32::INFINITY, |display| {
             f32::from(display.bounds().size.height)
@@ -1006,7 +1078,8 @@ impl Notch {
                 Mode::Compact => self.compact_size,
                 Mode::Collapsed if pomodoro_prompt => self.compact_size,
                 Mode::Collapsed => COLLAPSED_SIZE,
-                Mode::Expanded(_) => EXPANDED_SIZE,
+                Mode::Expanded(Some(_)) => EXPANDED_SIZE,
+                Mode::Expanded(None) => (EXPANDED_SIZE.0, self.compact_size.1),
                 Mode::Notifications => (
                     EXPANDED_SIZE.0,
                     self.compact_size.1 + self.notifications.list_height(),
@@ -1052,11 +1125,12 @@ impl Notch {
         let shown_calendar = closing.map_or(self.calendar, |panel| panel.calendar);
         let visible_page = match (shown_mode, &page_transition) {
             (Mode::Expanded(_), Some((frame, previous))) if !frame.incoming => Some(*previous),
-            (Mode::Expanded(page), _) => Some(page),
+            (Mode::Expanded(page), _) => page,
             _ => None,
-        };
+        }
+        .filter(|page| settings.page_visible(*page));
         let prayer_visible = visible_page == Some(Page::PrayerTimes);
-        let prayer = if prayer_visible || self.mode == Mode::Expanded(Page::PrayerTimes) {
+        let prayer = if prayer_visible || self.mode == Mode::Expanded(Some(Page::PrayerTimes)) {
             let now = Utc::now();
             self.update_prayer_schedule(prayer_city_id, now);
             self.prayer_schedule
@@ -1102,7 +1176,7 @@ impl Notch {
             .list_height()
             .min(screen_height - panel_top);
         // The prompt keeps the notch wide while the panel beneath it shrinks.
-        let panel_expansion = if pomodoro_prompt {
+        let panel_expansion = if pomodoro_prompt && shown_mode != Mode::Expanded(None) {
             let panel_height = if shown_mode == Mode::Notifications {
                 list_height
             } else {
@@ -1367,7 +1441,8 @@ impl Notch {
             })
             .when(
                 shown_calendar.is_none()
-                    && matches!(shown_mode, Mode::Expanded(_))
+                    && can_switch_page
+                    && matches!(shown_mode, Mode::Expanded(Some(_)))
                     && player_opacity > 0.0,
                 |notch| {
                     notch

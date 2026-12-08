@@ -1,8 +1,8 @@
 use gpui::{prelude::*, *};
 
 use super::{
-    MUTED_TEXT, save_error, setting_group, setting_row, setting_switch, step_button,
-    update_settings,
+    MUTED_TEXT, save_error, setting_button, setting_group, setting_row, setting_switch,
+    step_button, update_settings,
 };
 use crate::appearance::{
     AppearanceSettings, MAX_IDLE_COLLAPSE_DELAY_SECS, MIN_IDLE_COLLAPSE_DELAY_SECS,
@@ -55,6 +55,7 @@ impl Render for GeneralPage {
         let auto = settings.auto_minimal;
         let always = settings.always_minimal;
         let sync_visualizer = settings.sync_visualizer;
+        let page_order = settings.page_order;
         let seconds = settings.idle_collapse_seconds();
         let auto_switch =
             setting_switch("auto-minimal", auto).on_click(cx.listener(|page, _, _, cx| {
@@ -111,6 +112,42 @@ impl Render for GeneralPage {
                 )
             });
 
+        let page_rows = page_order.into_iter().enumerate().map(|(index, page)| {
+            let visible = setting_switch("show-page", settings.page_visible(page)).on_click(
+                cx.listener(move |general, _, _, cx| {
+                    general.update_settings(|settings| settings.toggle_page_visibility(page), cx);
+                }),
+            );
+            let button = |label, destination: Option<usize>| {
+                setting_button(
+                    label,
+                    destination.is_some(),
+                    cx.listener(move |page, _, _, cx| {
+                        if let Some(destination) = destination {
+                            page.update_settings(
+                                |settings| settings.page_order.swap(index, destination),
+                                cx,
+                            );
+                        }
+                    }),
+                )
+            };
+            setting_row(
+                page.label(),
+                div()
+                    .id(page.label())
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(div().mr(px(6.0)).child(visible))
+                    .child(button("↑", index.checked_sub(1)))
+                    .child(button(
+                        "↓",
+                        (index + 1 < page_order.len()).then_some(index + 1),
+                    )),
+            )
+        });
+
         div()
             .flex()
             .flex_col()
@@ -127,6 +164,7 @@ impl Render for GeneralPage {
                 "Playback",
                 [setting_row("Sync visualizer", sync_switch)],
             ))
+            .child(setting_group("Page order", page_rows))
             .when(self.save_failed, |page| page.child(save_error()))
     }
 }

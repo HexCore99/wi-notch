@@ -348,6 +348,14 @@ fn step_button(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
     let label = if increase { "+" } else { "−" };
+    setting_button(label, enabled, on_click)
+}
+
+fn setting_button(
+    label: &'static str,
+    enabled: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
     div()
         .id(label)
         .size(px(26.0))

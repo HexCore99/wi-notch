@@ -264,7 +264,10 @@ impl Notch {
                             notch.show_pomodoro_prompt(cx);
                             return false;
                         }
-                        if matches!(notch.mode, Mode::Compact | Mode::Expanded(Page::Pomodoro)) {
+                        if matches!(
+                            notch.mode,
+                            Mode::Compact | Mode::Expanded(Some(Page::Pomodoro))
+                        ) {
                             cx.notify();
                         }
                         true

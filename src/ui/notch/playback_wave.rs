@@ -10,7 +10,6 @@ const BOUNCE_DURATION: Duration = Duration::from_millis(675);
 const ATTACK_TIME: Duration = Duration::from_millis(38);
 const RELEASE_TIME: Duration = Duration::from_millis(105);
 const MAX_HEIGHTS: [f32; 5] = [7.0, 10.0, 13.0, 10.0, 7.0];
-const SILENCE: [f32; 5] = [0.0; 5];
 pub(super) const PEAK_INTERVAL: Duration = Duration::from_millis(65);
 
 fn wave_levels(elapsed: Duration, period: Duration) -> [f32; 5] {
@@ -61,60 +60,58 @@ impl WaveFrame {
 
 #[derive(Default)]
 pub(super) struct ReactiveWave {
-    from: [f32; 5],
-    target: [f32; 5],
+    from: f32,
+    target: f32,
     sampled_at: Option<Instant>,
 }
 
 impl ReactiveWave {
     pub(super) fn push_peak(&mut self, peak: Option<f32>, now: Instant) -> bool {
-        let level = peak
+        // Make moderate peaks more visible while keeping the loudest peaks distinct.
+        let target = peak
             .filter(|peak| peak.is_finite() && *peak >= 0.002)
             .unwrap_or_default()
             .min(1.0)
-            .sqrt();
-        let mut target = self.target;
-        target.rotate_right(1);
-        target[0] = level;
+            .powf(0.4);
         if target == self.target {
             return false;
         }
 
-        self.from = self.levels(now).0;
+        self.from = self.level(now);
         self.target = target;
         self.sampled_at = Some(now);
         true
     }
 
-    fn levels(&self, now: Instant) -> ([f32; 5], bool) {
+    fn level(&self, now: Instant) -> f32 {
         let Some(start) = self.sampled_at else {
-            return (self.target, false);
+            return self.target;
         };
         let elapsed = now.saturating_duration_since(start).as_secs_f32();
-        let rise = (-elapsed / ATTACK_TIME.as_secs_f32()).exp();
-        let fall = (-elapsed / RELEASE_TIME.as_secs_f32()).exp();
-        let levels = std::array::from_fn(|index| {
-            let target = self.target[index];
-            let difference = self.from[index] - target;
-            let remaining = difference * if difference < 0.0 { rise } else { fall };
-            if remaining.abs() <= 0.004 {
-                target
-            } else {
-                target + remaining
-            }
-        });
-        (levels, levels != self.target)
+        let difference = self.from - self.target;
+        let response = if difference < 0.0 {
+            ATTACK_TIME
+        } else {
+            RELEASE_TIME
+        };
+        let remaining = difference * (-elapsed / response.as_secs_f32()).exp();
+        if remaining.abs() <= 0.004 {
+            self.target
+        } else {
+            self.target + remaining
+        }
     }
 
     pub(super) fn frame(&self, now: Instant, elapsed: Duration) -> WaveFrame {
-        let (levels, animating) = self.levels(now);
+        let level = self.level(now);
         let bounce = wave_levels(elapsed, BOUNCE_DURATION);
         WaveFrame {
+            // Every bar reacts to the same peak and keeps its own bounce phase.
             heights: std::array::from_fn(|index| {
-                let strength = levels[index] * (0.35 + 0.65 * bounce[index]);
+                let strength = level * (0.6 + 0.4 * bounce[index]);
                 bar_height(index, strength)
             }),
-            animating: animating || levels != SILENCE,
+            animating: self.target > 0.0 || level > 0.0,
         }
     }
 }
@@ -149,17 +146,9 @@ mod tests {
         assert_eq!(quiet.heights, [2.0; 5]);
         assert!(!quiet.animating);
         assert!(wave.push_peak(Some(0.0625), start));
-        assert!(wave.push_peak(Some(0.25), start + PEAK_INTERVAL));
+        assert!(wave.frame(start + PEAK_INTERVAL, PEAK_INTERVAL).animating);
 
-        let second_sample = start + PEAK_INTERVAL * 2;
-        let levels = wave.levels(second_sample).0;
-        assert!((0.25..0.5).contains(&levels[0]));
-        assert!((0.0..0.25).contains(&levels[1]));
-        assert!(wave.frame(second_sample, PEAK_INTERVAL * 2).animating);
-
-        for step in 2..=6 {
-            wave.push_peak(None, start + PEAK_INTERVAL * step);
-        }
+        assert!(wave.push_peak(None, start + PEAK_INTERVAL));
         let settled = Duration::from_secs(1);
         let quiet = wave.frame(start + settled, settled);
         assert_eq!(quiet.heights, [2.0; 5]);
@@ -167,12 +156,22 @@ mod tests {
     }
 
     #[test]
+    fn a_single_audio_peak_lifts_all_five_bars() {
+        let start = Instant::now();
+        let mut wave = ReactiveWave::default();
+        wave.push_peak(Some(0.25), start);
+
+        for phase in 0..8 {
+            let frame = wave.frame(start + PEAK_INTERVAL, BOUNCE_DURATION * phase / 8);
+            assert!(frame.heights.into_iter().all(|height| height >= 3.0));
+        }
+    }
+
+    #[test]
     fn steady_peaks_keep_the_bars_moving() {
         let start = Instant::now();
         let mut wave = ReactiveWave::default();
-        for step in 0..5 {
-            wave.push_peak(Some(0.64), start + PEAK_INTERVAL * step);
-        }
+        wave.push_peak(Some(0.64), start);
 
         let settled = start + Duration::from_secs(1);
         assert!(!wave.push_peak(Some(0.64), settled));
@@ -189,12 +188,12 @@ mod tests {
         wave.push_peak(Some(1.0), start);
 
         let change = start + PEAK_INTERVAL;
-        let rising = wave.levels(change).0[0];
+        let rising = wave.level(change);
         assert!((0.5..1.0).contains(&rising));
         assert!(wave.push_peak(None, change));
-        assert_eq!(wave.levels(change).0[0], rising);
+        assert_eq!(wave.level(change), rising);
 
-        let falling = wave.levels(change + PEAK_INTERVAL).0[0];
+        let falling = wave.level(change + PEAK_INTERVAL);
         assert!(falling < rising && falling > rising / 2.0);
     }
 }

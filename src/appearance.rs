@@ -124,6 +124,49 @@ impl Default for SoundSetting {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotchPage {
+    Music,
+    PrayerTimes,
+    Pomodoro,
+}
+
+impl NotchPage {
+    pub const DEFAULT_ORDER: [Self; 3] = [Self::Music, Self::PrayerTimes, Self::Pomodoro];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Music => "Music",
+            Self::PrayerTimes => "Prayer Times",
+            Self::Pomodoro => "Pomodoro",
+        }
+    }
+}
+
+fn deserialize_page_order<'de, D>(deserializer: D) -> Result<[NotchPage; 3], D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    let order = serde_json::from_value::<[NotchPage; 3]>(value)
+        .ok()
+        .filter(|order| {
+            NotchPage::DEFAULT_ORDER
+                .iter()
+                .all(|page| order.contains(page))
+        });
+    Ok(order.unwrap_or(NotchPage::DEFAULT_ORDER))
+}
+
+fn deserialize_hidden_pages<'de, D>(deserializer: D) -> Result<Vec<NotchPage>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct AppearanceSettings {
@@ -137,6 +180,10 @@ pub struct AppearanceSettings {
     pub auto_minimal: bool,
     pub always_minimal: bool,
     pub sync_visualizer: bool,
+    #[serde(deserialize_with = "deserialize_page_order")]
+    pub page_order: [NotchPage; 3],
+    #[serde(deserialize_with = "deserialize_hidden_pages")]
+    hidden_pages: Vec<NotchPage>,
     pub idle_collapse_delay_secs: u32,
     pub prayer_city_id: u32,
     pub prayer_reminders: ReminderSettings,
@@ -157,6 +204,8 @@ impl Default for AppearanceSettings {
             auto_minimal: false,
             always_minimal: false,
             sync_visualizer: false,
+            page_order: NotchPage::DEFAULT_ORDER,
+            hidden_pages: Vec::new(),
             idle_collapse_delay_secs: 20,
             prayer_city_id: DHAKA_ID,
             prayer_reminders: ReminderSettings::default(),
@@ -167,6 +216,24 @@ impl Default for AppearanceSettings {
 }
 
 impl AppearanceSettings {
+    pub fn page_visible(&self, page: NotchPage) -> bool {
+        !self.hidden_pages.contains(&page)
+    }
+
+    pub fn visible_pages(&self) -> impl Iterator<Item = NotchPage> + '_ {
+        self.page_order
+            .into_iter()
+            .filter(|page| self.page_visible(*page))
+    }
+
+    pub fn toggle_page_visibility(&mut self, page: NotchPage) {
+        if self.page_visible(page) {
+            self.hidden_pages.push(page);
+        } else {
+            self.hidden_pages.retain(|hidden| *hidden != page);
+        }
+    }
+
     pub fn idle_collapse_seconds(&self) -> u32 {
         self.idle_collapse_delay_secs
             .clamp(MIN_IDLE_COLLAPSE_DELAY_SECS, MAX_IDLE_COLLAPSE_DELAY_SECS)
@@ -243,6 +310,8 @@ mod tests {
             auto_minimal: false,
             always_minimal: false,
             sync_visualizer: false,
+            page_order: NotchPage::DEFAULT_ORDER,
+            hidden_pages: Vec::new(),
             idle_collapse_delay_secs: 20,
             prayer_city_id: DHAKA_ID,
             prayer_reminders: ReminderSettings::default(),
@@ -283,11 +352,36 @@ mod tests {
         assert!(!settings.auto_minimal);
         assert!(!settings.always_minimal);
         assert!(!settings.sync_visualizer);
+        assert_eq!(settings.page_order, NotchPage::DEFAULT_ORDER);
+        assert_eq!(
+            settings.visible_pages().count(),
+            NotchPage::DEFAULT_ORDER.len()
+        );
         assert_eq!(settings.idle_collapse_seconds(), 20);
         assert_eq!(settings.prayer_city_id, DHAKA_ID);
         assert_eq!(settings.prayer_reminders, ReminderSettings::default());
         assert!(settings.pomodoro_session_names.is_empty());
         assert!(settings.pomodoro_repeat_sound);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_page_order_preserves_other_preferences() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let file = directory.path().join("settings.json");
+        for order in [
+            r#"["music","music","pomodoro"]"#,
+            r#"["music","pomodoro"]"#,
+            r#"["music","prayer_times","unknown"]"#,
+        ] {
+            fs::write(
+                &file,
+                format!(r#"{{"background":"charcoal","page_order":{order}}}"#),
+            )?;
+            let settings = AppearanceSettings::load_from(directory.path());
+            assert_eq!(settings.page_order, NotchPage::DEFAULT_ORDER);
+            assert_eq!(settings.background, Background::Charcoal);
+        }
         Ok(())
     }
 
@@ -348,6 +442,12 @@ mod tests {
             auto_minimal: true,
             always_minimal: true,
             sync_visualizer: true,
+            page_order: [
+                NotchPage::Pomodoro,
+                NotchPage::Music,
+                NotchPage::PrayerTimes,
+            ],
+            hidden_pages: vec![NotchPage::Music],
             idle_collapse_delay_secs: 45,
             prayer_city_id: 5_128_581,
             prayer_reminders: ReminderSettings {
