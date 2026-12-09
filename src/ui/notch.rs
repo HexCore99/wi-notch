@@ -10,7 +10,8 @@ use super::animation::{PageDirection, SizeAnimation, page_transition_frame};
 use super::calendar::{self, Calendar};
 use super::music_player::MusicPlayer;
 use super::notifications::{
-    MAX_LIST_HEIGHT, Notifications, PREVIEW_HEIGHT, render_artwork, render_icon, render_icon_pixels,
+    MAX_LIST_HEIGHT, Notifications, PREVIEW_HEIGHT, TOOLBAR_HEIGHT, render_artwork, render_icon,
+    render_icon_pixels,
 };
 use super::prayer_times;
 use super::settings::{Page as SettingsPage, SettingsView};
@@ -116,7 +117,8 @@ impl Notch {
     pub fn surface_size(compact_height: f32, screen_height: Pixels) -> Size<Pixels> {
         size(
             px(SURFACE_WIDTH),
-            px(compact_height + MAX_LIST_HEIGHT + PROMPT_HEIGHT).min(screen_height),
+            px(compact_height + TOOLBAR_HEIGHT + MAX_LIST_HEIGHT + PROMPT_HEIGHT)
+                .min(screen_height),
         )
     }
 
@@ -258,10 +260,13 @@ impl Notch {
             cx.spawn_in(window, async move |this, cx| {
                 let executor = cx.background_executor().clone();
                 loop {
+                    let poll_started = Instant::now();
                     let (access, snapshot) = executor.spawn(async { Listener::poll() }).await;
                     if this
                         .update_in(cx, |notch, _, cx| {
-                            notch.sync_notifications(access, snapshot, cx)
+                            if !notch.notifications.was_cleared_since(poll_started) {
+                                notch.sync_notifications(access, snapshot, cx);
+                            }
                         })
                         .is_err()
                     {
@@ -674,6 +679,20 @@ impl Notch {
         cx.notify();
     }
 
+    fn clear_notifications(&mut self, cx: &mut Context<Self>) {
+        if self.mode != Mode::Notifications || !self.notifications.can_clear() {
+            return;
+        }
+        self.notifications.clear_failed = true;
+        if let Ok(listener) = Listener::connect() {
+            match listener.clear_all() {
+                Ok(()) => self.notifications.clear_all(Instant::now()),
+                Err(error) => eprintln!("Failed to clear Windows notifications: {error}"),
+            }
+        }
+        cx.notify();
+    }
+
     fn request_notification_access(&mut self, cx: &mut Context<Self>) {
         if self.notifications.requesting {
             return;
@@ -754,8 +773,9 @@ impl Notch {
     fn sync_notification_artwork(&mut self, toasts: &[Toast], cx: &mut Context<Self>) {
         let keys: HashSet<_> = toasts.iter().map(|toast| toast.key).collect();
         let preview_key = self.shown_preview.as_ref().map(|preview| preview.toast.key);
+        let clearing = self.notifications.is_clearing();
         self.notifications.artwork.retain(|key, image| {
-            if preview_key == Some(*key) || keys.contains(key) {
+            if clearing || preview_key == Some(*key) || keys.contains(key) {
                 return true;
             }
             if let Some(image) = image.take() {
@@ -819,8 +839,9 @@ impl Notch {
             .shown_preview
             .as_ref()
             .map(|preview| &preview.toast.app_id);
+        let clearing = self.notifications.is_clearing();
         self.notifications.icons.retain(|id, icon| {
-            if preview_app == Some(id) || apps.contains_key(id) {
+            if clearing || preview_app == Some(id) || apps.contains_key(id) {
                 return true;
             }
             if let Some(image) = icon.take() {
@@ -1047,6 +1068,13 @@ impl Notch {
         let sync_visualizer = settings.sync_visualizer;
         let prayer_city_id = settings.prayer_city_id;
         let can_switch_page = settings.visible_pages().count() > 1;
+        let clear_opacity = self.notifications.clear_opacity(now);
+        let show_notification_toolbar = self.notifications.can_clear() || clear_opacity.is_some();
+        let toolbar_height = if show_notification_toolbar {
+            TOOLBAR_HEIGHT
+        } else {
+            0.0
+        };
         let calendar_open = self.calendar.is_some();
         let screen_height = window.display(cx).map_or(f32::INFINITY, |display| {
             f32::from(display.bounds().size.height)
@@ -1082,7 +1110,7 @@ impl Notch {
                 Mode::Expanded(None) => (EXPANDED_SIZE.0, self.compact_size.1),
                 Mode::Notifications => (
                     EXPANDED_SIZE.0,
-                    self.compact_size.1 + self.notifications.list_height(),
+                    self.compact_size.1 + toolbar_height + self.notifications.list_height(),
                 ),
                 Mode::Preview(_) => (EXPANDED_SIZE.0, PREVIEW_HEIGHT),
             }
@@ -1174,11 +1202,11 @@ impl Notch {
         let list_height = self
             .notifications
             .list_height()
-            .min(screen_height - panel_top);
+            .min((screen_height - panel_top - toolbar_height).max(0.0));
         // The prompt keeps the notch wide while the panel beneath it shrinks.
         let panel_expansion = if pomodoro_prompt && shown_mode != Mode::Expanded(None) {
             let panel_height = if shown_mode == Mode::Notifications {
-                list_height
+                toolbar_height + list_height
             } else {
                 EXPANDED_SIZE.1 - self.compact_size.1
             };
@@ -1212,6 +1240,7 @@ impl Notch {
             });
         if self.animation.is_some()
             || page_transition.is_some()
+            || clear_opacity.is_some()
             || volume.is_some_and(|frame| frame.animating)
             || wave.as_ref().is_some_and(|frame| frame.animating)
         {
@@ -1468,8 +1497,18 @@ impl Notch {
                     let view = cx.weak_entity();
                     let dismiss_view = view.clone();
                     notch.child(
-                        self.notifications
-                            .panel(
+                        div()
+                            .w(px(EXPANDED_SIZE.0))
+                            .flex_none()
+                            .flex()
+                            .flex_col()
+                            .relative()
+                            .when(show_notification_toolbar, |panel| {
+                                panel.child(self.notifications.toolbar(
+                                    cx.listener(|this, _, _, cx| this.clear_notifications(cx)),
+                                ))
+                            })
+                            .child(self.notifications.panel(
                                 list_height,
                                 window,
                                 cx.listener(move |this, event: &ScrollEvent, window, cx| {
@@ -1491,10 +1530,11 @@ impl Notch {
                                         notch.dismiss_notification(key, cx)
                                     });
                                 },
-                            )
-                            .w(px(EXPANDED_SIZE.0))
-                            .flex_none()
-                            .opacity(player_opacity),
+                            ))
+                            .when(clear_opacity.is_some(), |panel| {
+                                panel.child(div().absolute().inset_0().occlude())
+                            })
+                            .opacity(player_opacity * clear_opacity.unwrap_or(1.0)),
                     )
                 },
             )

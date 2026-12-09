@@ -3,3 +3,4 @@
 - [] Add Sound control
 - [x] not expanding on hover
 - [x] show a notification 10 minute before the prayer and the right time of the prayer
+- [x] clear notifications button

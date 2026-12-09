@@ -19,8 +19,10 @@ const ROW_STRIDE: f32 = ROW_HEIGHT + ROW_GAP;
 const LIST_PADDING: f32 = 4.0;
 const MAX_ROWS: usize = 6;
 pub(super) const MAX_LIST_HEIGHT: f32 = rows_height(MAX_ROWS);
+pub(super) const TOOLBAR_HEIGHT: f32 = 28.0;
 const SCROLL_DURATION: Duration = Duration::from_millis(120);
 const ROW_FADE_DURATION: Duration = Duration::from_millis(240);
+const CLEAR_FADE_DURATION: Duration = Duration::from_millis(220);
 const ICON_SIZE: u32 = 18;
 pub const PREVIEW_HEIGHT: f32 = 64.0;
 
@@ -79,12 +81,21 @@ fn fade_in_progress(entered: Instant, now: Instant) -> f32 {
     (now.duration_since(entered).as_secs_f32() / ROW_FADE_DURATION.as_secs_f32()).min(1.0)
 }
 
+struct ClearingRows {
+    items: Vec<Toast>,
+    scroll_offset: f32,
+    started: Instant,
+}
+
 pub struct Notifications {
     pub access: Access,
     pub requesting: bool,
     pub icons: HashMap<String, Option<Arc<RenderImage>>>,
     pub artwork: HashMap<ToastKey, Option<Arc<RenderImage>>>,
     pub action_error: Option<(ToastKey, &'static str)>,
+    pub clear_failed: bool,
+    cleared_at: Option<Instant>,
+    clearing_rows: Option<ClearingRows>,
     scroll: ScrollAnimation,
     visible_since: HashMap<ToastKey, Instant>,
     items: Vec<Toast>,
@@ -101,6 +112,9 @@ impl Notifications {
             icons: HashMap::new(),
             artwork: HashMap::new(),
             action_error: None,
+            clear_failed: false,
+            cleared_at: None,
+            clearing_rows: None,
             scroll: ScrollAnimation::default(),
             visible_since: HashMap::new(),
             items: Vec::new(),
@@ -124,6 +138,8 @@ impl Notifications {
             self.unread.clear();
             self.dismissed.clear();
             self.action_error = None;
+            self.clear_failed = false;
+            self.clearing_rows = None;
             self.initialized = false;
             self.scroll = ScrollAnimation::default();
             self.visible_since.clear();
@@ -179,8 +195,10 @@ impl Notifications {
     }
 
     pub fn open(&mut self) {
+        self.clearing_rows = None;
         self.mark_read();
         self.action_error = None;
+        self.clear_failed = false;
         self.scroll = ScrollAnimation::default();
         self.visible_since.clear();
     }
@@ -200,11 +218,54 @@ impl Notifications {
         self.visible_since.remove(&key);
     }
 
+    pub fn clear_all(&mut self, now: Instant) {
+        let items = std::mem::take(&mut self.items);
+        self.dismissed.extend(items.iter().map(|toast| toast.key));
+        self.clearing_rows = Some(ClearingRows {
+            items,
+            scroll_offset: self.scroll.position(now).0,
+            started: now,
+        });
+        self.cleared_at = Some(now);
+        self.mark_read();
+        self.action_error = None;
+        self.clear_failed = false;
+        self.scroll = ScrollAnimation::default();
+    }
+
+    pub fn is_clearing(&self) -> bool {
+        self.clearing_rows.is_some()
+    }
+
+    pub fn clear_opacity(&mut self, now: Instant) -> Option<f32> {
+        let clearing = self.clearing_rows.as_ref()?;
+        let elapsed = now.saturating_duration_since(clearing.started);
+        if elapsed >= CLEAR_FADE_DURATION {
+            self.clearing_rows = None;
+            self.visible_since.clear();
+            return None;
+        }
+        Some(1.0 - elapsed.as_secs_f32() / CLEAR_FADE_DURATION.as_secs_f32())
+    }
+
+    pub fn was_cleared_since(&self, started: Instant) -> bool {
+        self.cleared_at
+            .is_some_and(|cleared_at| cleared_at >= started)
+    }
+
+    pub fn can_clear(&self) -> bool {
+        self.access == Access::Allowed && !self.is_clearing() && !self.items.is_empty()
+    }
+
     pub fn list_height(&self) -> f32 {
-        if self.items.is_empty() {
+        let items = self
+            .clearing_rows
+            .as_ref()
+            .map_or(&self.items, |clearing| &clearing.items);
+        if items.is_empty() {
             84.0
         } else {
-            rows_height(self.items.len().min(MAX_ROWS))
+            rows_height(items.len().min(MAX_ROWS))
         }
     }
 
@@ -251,6 +312,39 @@ impl Notifications {
             })
     }
 
+    pub fn toolbar(&self, clear: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Div {
+        div()
+            .h(px(TOOLBAR_HEIGHT))
+            .px(px(12.0))
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .text_size(px(12.0))
+            .when(self.clear_failed, |toolbar| {
+                toolbar.child(
+                    div()
+                        .text_color(rgb(0xffa59c))
+                        .child("Windows couldn’t clear notifications."),
+                )
+            })
+            .child(
+                div()
+                    .id("clear-all-notifications")
+                    .ml_auto()
+                    .h(px(24.0))
+                    .px(px(8.0))
+                    .flex()
+                    .items_center()
+                    .rounded_md()
+                    .bg(rgb(0x28282a))
+                    .cursor_pointer()
+                    .hover(|button| button.bg(rgb(0x3a3a3c)))
+                    .child("Clear all")
+                    .on_click(clear),
+            )
+    }
+
     pub fn panel(
         &mut self,
         height: f32,
@@ -268,10 +362,15 @@ impl Notifications {
             .relative()
             .overflow_hidden()
             .px(px(12.0));
-        if self.access == Access::Allowed && !self.items.is_empty() {
+        let clearing = self.clearing_rows.as_ref();
+        let items = clearing.map_or(self.items.as_slice(), |rows| rows.items.as_slice());
+        if self.access == Access::Allowed && !items.is_empty() {
             let now = Instant::now();
-            let (offset, mut animating) = self.scroll.position(now);
-            let offset = offset.clamp(0.0, (rows_height(self.items.len()) - height).max(0.0));
+            let (offset, mut animating) = clearing.map_or_else(
+                || self.scroll.position(now),
+                |rows| (rows.scroll_offset, false),
+            );
+            let offset = offset.clamp(0.0, (rows_height(items.len()) - height).max(0.0));
 
             // Lay out one extra card at each edge before it starts entering the viewport.
             let first_visible = ((offset - LIST_PADDING) / ROW_STRIDE).floor().max(0.0) as usize;
@@ -279,9 +378,9 @@ impl Notifications {
             let end = ((offset + height - LIST_PADDING) / ROW_STRIDE)
                 .ceil()
                 .max(0.0) as usize;
-            let end = (end + 1).min(self.items.len());
+            let end = (end + 1).min(items.len());
             let first_top = LIST_PADDING + first as f32 * ROW_STRIDE - offset;
-            let visible = &self.items[first..end];
+            let visible = &items[first..end];
             self.visible_since
                 .retain(|key, _| visible.iter().any(|toast| toast.key == *key));
             let mut rows = Vec::with_capacity(visible.len());
@@ -305,17 +404,19 @@ impl Notifications {
             if animating {
                 window.request_animation_frame();
             }
-            return panel.on_scroll(scroll).child(
-                div()
-                    .absolute()
-                    .left(px(12.0))
-                    .right(px(12.0))
-                    .top(px(first_top))
-                    .flex()
-                    .flex_col()
-                    .gap(px(ROW_GAP))
-                    .children(rows),
-            );
+            return panel
+                .when(clearing.is_none(), |panel| panel.on_scroll(scroll))
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(12.0))
+                        .right(px(12.0))
+                        .top(px(first_top))
+                        .flex()
+                        .flex_col()
+                        .gap(px(ROW_GAP))
+                        .children(rows),
+                );
         }
         self.visible_since.clear();
 
@@ -636,8 +737,9 @@ fn message(toast: &Toast, error: Option<&str>, lines: usize) -> Div {
 #[cfg(test)]
 mod tests {
     use super::{
-        ICON_SIZE, Notifications, ROW_FADE_DURATION, ROW_HEIGHT, ROW_STRIDE, SCROLL_DURATION,
-        ScrollAnimation, fade_in_progress, resize_icon, row_opacity, trim_transparent_padding,
+        CLEAR_FADE_DURATION, ICON_SIZE, Notifications, ROW_FADE_DURATION, ROW_HEIGHT, ROW_STRIDE,
+        SCROLL_DURATION, ScrollAnimation, fade_in_progress, resize_icon, row_opacity,
+        trim_transparent_padding,
     };
     use crate::windows::notifications::{Access, Toast, ToastKey};
     use ::image::{Rgba, RgbaImage};
@@ -775,6 +877,51 @@ mod tests {
         list.sync(vec![replacement.clone(), other.clone()], true);
         assert_eq!(list.items, [replacement, other]);
         assert!(list.dismissed.is_empty());
+    }
+
+    #[test]
+    fn clear_all_empties_the_list_and_keeps_new_notifications() {
+        let mut list = Notifications::new(Access::Allowed);
+        list.sync(Vec::new(), false);
+        let items: Vec<_> = (1..=8).map(|id| toast(id, i64::from(id))).collect();
+        list.sync(items.clone(), false);
+        let before = Instant::now();
+        list.scroll.target = ROW_STRIDE;
+        list.clear_failed = true;
+        assert!(list.can_clear());
+        let old_height = list.list_height();
+
+        let cleared_at = before + Duration::from_millis(1);
+        list.clear_all(cleared_at);
+        assert!(!list.can_clear());
+        assert!(list.items.is_empty());
+        assert!(list.unread.is_empty());
+        assert!(!list.clear_failed);
+        assert_eq!(list.scroll.position(cleared_at), (0.0, false));
+        assert_eq!(
+            list.clearing_rows.as_ref().unwrap().scroll_offset,
+            ROW_STRIDE
+        );
+        assert_eq!(list.list_height(), old_height);
+        assert_eq!(list.clear_opacity(cleared_at), Some(1.0));
+        assert_eq!(
+            list.clear_opacity(cleared_at + CLEAR_FADE_DURATION / 2),
+            Some(0.5)
+        );
+        assert!(list.was_cleared_since(before));
+        assert!(!list.was_cleared_since(cleared_at + Duration::from_millis(1)));
+
+        let fresh = toast(1, 20);
+        let mut snapshot = items;
+        snapshot.insert(0, fresh.clone());
+        assert_eq!(list.sync(snapshot, true), (true, Some(fresh.key)));
+        assert_eq!(list.items, [fresh]);
+        assert!(!list.can_clear());
+        assert_eq!(list.list_height(), old_height);
+
+        assert_eq!(list.clear_opacity(cleared_at + CLEAR_FADE_DURATION), None);
+        assert!(list.can_clear());
+        assert!(list.list_height() < old_height);
     }
 
     #[test]

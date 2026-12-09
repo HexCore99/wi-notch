@@ -152,6 +152,13 @@ impl Listener {
         Ok(())
     }
 
+    pub fn clear_all(&self) -> ::windows::core::Result<()> {
+        if self.access() != Access::Allowed {
+            return Err(Error::from_hresult(E_ACCESSDENIED));
+        }
+        self.0.ClearNotifications()
+    }
+
     // Call this from the GPUI foreground task started by the Enable button.
     pub async fn request_access(&self) -> Access {
         let Ok(request) = self.0.RequestAccessAsync() else {
