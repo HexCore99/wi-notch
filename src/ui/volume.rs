@@ -7,7 +7,8 @@ use crate::windows::audio::{OutputVolume, Volume, VolumeKeyPresses};
 pub(super) const VOLUME_HUD_SIZE: (f32, f32) = (320.0, 36.0);
 const DISPLAY_TIME: Duration = Duration::from_millis(1500);
 const FILL_TIME: Duration = Duration::from_millis(170);
-const STRETCH_RISE: Duration = Duration::from_millis(65);
+// Leave time to rebound before the next poll while audio sync is sampling peaks.
+const STRETCH_RISE: Duration = Duration::from_millis(35);
 const STRETCH_RELEASE: Duration = Duration::from_millis(185);
 const STRETCH_WIDTH: f32 = 12.0;
 
@@ -150,10 +151,10 @@ impl VolumeFeedback {
 
 fn volume_icon(volume: Volume) -> &'static str {
     match (volume.muted, volume.percent) {
-        (true, _) | (_, 0) => "\u{e74f}",
-        (_, 1..=33) => "\u{e993}",
-        (_, 34..=66) => "\u{e994}",
-        _ => "\u{e995}",
+        (true, _) | (_, 0) => "volume-mute.svg",
+        (_, 1..=33) => "volume-low.svg",
+        (_, 34..=66) => "volume-medium.svg",
+        _ => "volume-high.svg",
     }
 }
 
@@ -163,13 +164,11 @@ pub(super) fn volume_bar(frame: VolumeFrame) -> Div {
         .items_center()
         .gap(px(14.0))
         .child(
-            div()
-                .w(px(18.0))
+            svg()
+                .path(volume_icon(frame.volume))
+                .size(px(18.0))
                 .flex_none()
-                .font_family("Segoe MDL2 Assets")
-                .font_weight(FontWeight::NORMAL)
-                .text_size(px(16.0))
-                .child(volume_icon(frame.volume)),
+                .text_color(rgb(0xffffff)),
         )
         .child(
             div()
@@ -290,6 +289,33 @@ mod tests {
         assert!(feedback.frame(minimum_at + STRETCH_RISE).unwrap().stretch < 0.0);
         let settled_at = minimum_at + STRETCH_RISE + STRETCH_RELEASE;
         assert_eq!(feedback.frame(settled_at).unwrap().stretch, 0.0);
+    }
+
+    #[test]
+    fn fast_volume_up_repeats_rebound_between_stretches() {
+        let mut feedback = VolumeFeedback::default();
+        let start = Instant::now();
+        let repeat_interval = Duration::from_millis(65);
+        feedback.update(reading("speakers", 100, false), start, NO_KEYS);
+
+        for repeat in 0..12 {
+            let now = start + repeat_interval * repeat;
+            let volume_up = VolumeKeyPresses {
+                up: true,
+                down: false,
+            };
+            assert!(feedback.update(reading("speakers", 100, false), now, volume_up));
+            let peak = feedback.frame(now + STRETCH_RISE).unwrap().stretch;
+            let rebound = feedback.frame(now + repeat_interval).unwrap().stretch;
+            assert!(peak - rebound >= 3.0);
+        }
+
+        let last_press = start + repeat_interval * 11;
+        let settled = feedback
+            .frame(last_press + STRETCH_RISE + STRETCH_RELEASE)
+            .unwrap();
+        assert_eq!(settled.stretch, 0.0);
+        assert!(!settled.animating);
     }
 
     #[test]
