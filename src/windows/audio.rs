@@ -81,7 +81,7 @@ fn play_sound_file(path: &Path, flags: SND_FLAGS) -> bool {
 fn play_builtin_sound(sound: AlertSound, flags: SND_FLAGS) -> bool {
     // The embedded bytes stay valid for the duration of asynchronous playback.
     let wav: &'static [u8] = match sound {
-        AlertSound::Notification => include_bytes!("../../assets/sounds/notification.wav"),
+        AlertSound::Notification => include_bytes!(concat!(env!("OUT_DIR"), "/notification.wav")),
         AlertSound::Prayer => include_bytes!("../../assets/sounds/prayer.wav"),
         AlertSound::Pomodoro => include_bytes!("../../assets/sounds/pomodoro.wav"),
     };

@@ -102,6 +102,7 @@ impl NotificationsPage {
                 ),
                 setting_row(
                     div()
+                        .flex_1()
                         .min_w(px(0.0))
                         .pr(px(8.0))
                         .truncate()

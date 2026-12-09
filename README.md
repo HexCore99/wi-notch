@@ -1,48 +1,69 @@
 # wi-notch
 
-wi-notch is a desktop overlay for Windows 11. It puts the clock, media controls, notifications, and timers in a notch at the top of your display. Hover over the notch to expand it.
+wi-notch is a desktop overlay for Windows 11 that puts the clock, media controls, notifications, and timers in a compact notch at the top of your display. Hover over it to open your controls.
 
-> **Early development.** wi-notch is in alpha. Updates will come frequently, and features, settings, and behavior may change between builds.
+[Download for Windows](https://github.com/HexCore99/wi-notch/releases/latest) · [Features](#features) · [Build from source](#build-from-source)
 
 ![Switching between the Music, Prayer Times, and Pomodoro views in wi-notch](docs/demos/gif/page-navigation.gif)
 
-## Download and run
+## Install and run
 
-1. Download the Windows x64 executable from [GitHub Releases](https://github.com/HexCore99/wi-notch/releases).
-2. Open the downloaded `.exe`.
-3. Hover over the clock. Use the side arrows to switch views, click the date to open the calendar, or click the gear for Settings.
+**Requires Windows 11 x64.** The download is a portable, unsigned executable.
 
-The app runs directly from the downloaded file. Use Task Manager to end the wi-notch process if you need to close the overlay.
+1. Download the file ending in `-windows-x64.exe`. [Latest release](https://github.com/HexCore99/wi-notch/releases/latest)
+2. Open the downloaded `.exe` to start wi-notch.
+3. Hover over the notch. Use the side arrows to switch pages, the date to open the calendar, and the gear to open Settings.
 
-### Windows notifications
+If Windows reports a missing `VCRUNTIME140.dll`, install the Microsoft Visual C++ Redistributable for x64 and open wi-notch again. [Microsoft runtime downloads](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist#latest-supported-redistributable-version)
 
-Click the bell to open the notification center. If wi-notch asks you to enable access, select **Enable Windows notifications** and approve the Windows prompt.
+To close wi-notch, end the `wi-notch.exe` process in Task Manager. Settings are saved in `%LOCALAPPDATA%\wi-notch\settings.json`.
 
-The portable notification listener was verified on Windows 11 26H2. Availability can vary by Windows build and privacy settings. wi-notch keeps notification text in memory. It uses a read-only lookup of Windows notification history to open specific notifications from supported browsers.
+### Enable Windows notifications
+
+Open the bell, select **Enable Windows notifications** if prompted, and allow access in the Windows dialog. Availability depends on your Windows build and privacy settings. You can manage access in **Windows Settings → Privacy & security → Notifications**.
+
+wi-notch keeps notification text in memory. For supported browsers, it reads Windows notification history to open an individual notification.
 
 ## Features
 
-- **Clock and calendar.** See the time and date at a glance and click the date to browse months. [Calendar demo](docs/demos/calendar.mp4)
-- **Media controls and volume.** See album artwork and playback progress, control supported Windows media sessions, and see volume changes in the notch. [Music controls demo](docs/demos/music-controls.mp4) · [Volume demo](docs/demos/volume-hud.mp4)
-- **Windows notifications.** See previews and an unread indicator, browse recent notifications, and open the source app from a notification. [Notification center demo](docs/demos/notification-center.mp4)
-- **Pomodoro.** Run 25-minute focus sessions with 5-minute breaks and a 15-minute break after every fourth round. End-of-phase prompts wait for you to choose what happens next. Change the optional 30-second repeat chime in **Settings → Pomodoro**. [Pomodoro reminder demo](docs/demos/pomodoro-reminder.mp4)
-- **Prayer times.** Search for a city offline, see a countdown to the next prayer, and enable reminders before or at the start of prayer. Dhaka is the default. Times use the Karachi method and Hanafi Asr. [Prayer times demo](docs/demos/prayer-times.mp4) · [Prayer reminders demo](docs/demos/prayer-reminders.mp4)
-- **Appearance and placement.** Choose a display, adjust the notch's vertical position, customize its color and corners, or use a minimal layout. [Display settings demo](docs/demos/display-settings.mp4) · [Minimal modes demo](docs/demos/minimal-modes.mp4)
+- **Clock and calendar.** Check the time and date at a glance, then click the date to browse months. [Calendar demo](docs/demos/calendar.mp4)
+- **Media and volume.** See album art and playback progress for supported Windows media sessions. Turn on **Sync visualizer** to make the bars react to audio, and use the volume overlay to see level and mute changes. [Music controls](docs/demos/music-controls.mp4) · [Synced visualizer](docs/demos/visualizer-synced.mp4) · [Volume overlay](docs/demos/volume-hud.mp4)
+- **Notification center.** See incoming previews and unread indicators, open the source app from a card, or dismiss cards individually. **Clear all** dismisses notifications from Windows Notification Center and fades out the cards in wi-notch. [Notification center demo](docs/demos/notification-center.mp4)
+- **Pomodoro.** Work in 25-minute sessions with progress dots, 5-minute breaks, and a 15-minute break after every fourth round. Name your sessions and choose what to start next at each prompt. [Break progress](docs/demos/pomodoro-break-progress.mp4) · [End-of-session prompts](docs/demos/pomodoro-reminder.mp4)
+- **Prayer times.** Search for a city offline, see the current prayer period, and enable reminders 10 minutes before prayer or at its start. Dhaka is the default city. Times use the Karachi method and Hanafi Asr. [Prayer times](docs/demos/prayer-times.mp4) · [Prayer reminders](docs/demos/prayer-reminders.mp4)
+- **Customization.** Reorder or hide pages in **Settings → General → Page order**. Adjust the display, vertical position, background, corners, expand and shrink durations, and alert sounds. [Page order](docs/demos/page-order-settings.mp4) · [Appearance](docs/demos/appearance-preview.mp4) · [Animation settings](docs/demos/animation-settings.mp4)
 
-Settings are saved locally in `%LOCALAPPDATA%\wi-notch\settings.json`.
+[Browse all demo videos and GIFs](docs/demos)
 
 ## Build from source
 
-Use the stable x64 MSVC Rust toolchain, Visual Studio C++ build tools, and the Windows SDK. [Rust on Windows prerequisites](https://rust-lang.github.io/rustup/installation/windows-msvc.html)
+### Prerequisites
+
+- Windows 11 x64 and Git.
+- Stable Rust with the `x86_64-pc-windows-msvc` toolchain. [Install Rust](https://rust-lang.org/tools/install/)
+- Visual Studio or Visual Studio Build Tools with **Desktop development with C++**, including the Windows SDK. [Rust MSVC setup guide](https://rust-lang.github.io/rustup/installation/windows-msvc.html)
+
+### Compile and test
+
+In PowerShell, clone the repository and build with the versions pinned in `Cargo.lock`.
 
 ```powershell
 git clone https://github.com/HexCore99/wi-notch.git
 cd wi-notch
-cargo run --locked
 cargo test --locked
+cargo build --release --locked
+.\target\release\wi-notch.exe
 ```
 
-On Windows, `cargo run` launches the registered development package so Windows can remember your notification permission. Enable Developer Mode for the first registration, then approve access from the notch's bell. [Development packaging guide](packaging/README.md)
+### Run the development package
+
+For development with Windows notification access, enable **Developer Mode** before the first registration. Close any running copy of wi-notch, then run the following from the repository root. [Microsoft’s Developer Mode instructions](https://learn.microsoft.com/en-us/windows/advanced-settings/developer-mode)
+
+```powershell
+cargo run --locked
+```
+
+The Cargo runner registers and opens **wi-notch (Development)**. Use the bell to approve notification access, which Windows remembers for that development app. [Development packaging guide](packaging/README.md)
 
 The application uses the community-published `gpui-pre` snapshot of Zed and its matching Windows platform support. [GPUI snapshot](https://crates.io/crates/gpui-pre/0.3.15)
 
