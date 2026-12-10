@@ -131,14 +131,16 @@ pub enum NotchPage {
     PrayerTimes,
     Pomodoro,
     FileShelf,
+    Clipboard,
 }
 
 impl NotchPage {
-    pub const DEFAULT_ORDER: [Self; 4] = [
+    pub const DEFAULT_ORDER: [Self; 5] = [
         Self::Music,
         Self::PrayerTimes,
         Self::Pomodoro,
         Self::FileShelf,
+        Self::Clipboard,
     ];
 
     pub fn label(self) -> &'static str {
@@ -147,11 +149,12 @@ impl NotchPage {
             Self::PrayerTimes => "Prayer Times",
             Self::Pomodoro => "Pomodoro",
             Self::FileShelf => "File Shelf",
+            Self::Clipboard => "Clipboard",
         }
     }
 }
 
-fn deserialize_page_order<'de, D>(deserializer: D) -> Result<[NotchPage; 4], D::Error>
+fn deserialize_page_order<'de, D>(deserializer: D) -> Result<[NotchPage; 5], D::Error>
 where
     D: serde::Deserializer<'de>,
 {
@@ -159,10 +162,16 @@ where
     let order = serde_json::from_value::<Vec<NotchPage>>(value)
         .ok()
         .and_then(|mut order| {
-            if order.len() == 3 && !order.contains(&NotchPage::FileShelf) {
+            if order.len() == 3
+                && !order.contains(&NotchPage::FileShelf)
+                && !order.contains(&NotchPage::Clipboard)
+            {
                 order.push(NotchPage::FileShelf);
             }
-            <[NotchPage; 4]>::try_from(order).ok()
+            if order.len() == 4 && !order.contains(&NotchPage::Clipboard) {
+                order.push(NotchPage::Clipboard);
+            }
+            <[NotchPage; 5]>::try_from(order).ok()
         })
         .filter(|order| {
             NotchPage::DEFAULT_ORDER
@@ -195,7 +204,7 @@ pub struct AppearanceSettings {
     pub always_minimal: bool,
     pub sync_visualizer: bool,
     #[serde(deserialize_with = "deserialize_page_order")]
-    pub page_order: [NotchPage; 4],
+    pub page_order: [NotchPage; 5],
     #[serde(deserialize_with = "deserialize_hidden_pages")]
     hidden_pages: Vec<NotchPage>,
     pub idle_collapse_delay_secs: u32,
@@ -396,12 +405,33 @@ mod tests {
                 NotchPage::Pomodoro,
                 NotchPage::Music,
                 NotchPage::PrayerTimes,
-                NotchPage::FileShelf
+                NotchPage::FileShelf,
+                NotchPage::Clipboard,
             ]
         );
         assert!(!settings.page_visible(NotchPage::Music));
         assert!(settings.page_visible(NotchPage::FileShelf));
+        assert!(settings.page_visible(NotchPage::Clipboard));
         Ok(())
+    }
+
+    #[test]
+    fn four_page_order_appends_clipboard() {
+        let settings: AppearanceSettings = serde_json::from_str(
+            r#"{"page_order":["file_shelf","prayer_times","music","pomodoro"],"hidden_pages":["file_shelf"]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            settings.page_order,
+            [
+                NotchPage::FileShelf,
+                NotchPage::PrayerTimes,
+                NotchPage::Music,
+                NotchPage::Pomodoro,
+                NotchPage::Clipboard,
+            ],
+        );
+        assert!(!settings.page_visible(NotchPage::FileShelf));
     }
 
     #[test]
@@ -487,6 +517,7 @@ mod tests {
                 NotchPage::Music,
                 NotchPage::PrayerTimes,
                 NotchPage::FileShelf,
+                NotchPage::Clipboard,
             ],
             hidden_pages: vec![NotchPage::Music],
             idle_collapse_delay_secs: 45,

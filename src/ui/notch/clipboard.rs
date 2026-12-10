@@ -1,0 +1,947 @@
+use std::{
+    borrow::Cow,
+    io::Cursor,
+    path::PathBuf,
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use gpui::{prelude::*, *};
+use image::{
+    DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, RgbaImage,
+    codecs::bmp::{BmpDecoder, BmpEncoder},
+};
+use sha2::{Digest, Sha256};
+
+use super::{Mode, Notch, PAGE_ARROW_WIDTH, Page};
+use crate::ui::{
+    notifications::render_image,
+    settings::text_input::{TextChanged, TextInput},
+};
+use crate::windows::clipboard::{self as native, ImageKind, Payload, Watch};
+
+pub(super) const WIDTH: f32 = 480.0;
+pub(super) const BODY_HEIGHT: f32 = 360.0;
+const MAX_ITEMS: usize = 100;
+const MAX_BYTES: usize = 128 * 1024 * 1024;
+const CLEAR_TIMEOUT: Duration = Duration::from_secs(3);
+const THUMBNAIL_HEIGHT: f32 = 84.0;
+const THUMBNAIL_WIDTH: f32 = 240.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Category {
+    All,
+    Text,
+    Links,
+    Images,
+    Files,
+}
+
+impl Category {
+    const OPTIONS: [(Self, &'static str); 5] = [
+        (Self::All, "All"),
+        (Self::Text, "Text"),
+        (Self::Links, "Links"),
+        (Self::Images, "Images"),
+        (Self::Files, "Files"),
+    ];
+
+    fn kind(self) -> &'static str {
+        match self {
+            Self::All | Self::Text => "Text",
+            Self::Links => "Link",
+            Self::Images => "Image",
+            Self::Files => "Files",
+        }
+    }
+}
+
+struct Prepared {
+    payload: Payload,
+    category: Category,
+    bytes: usize,
+    thumbnail: Option<RgbaImage>,
+    image_dimensions: Option<(u32, u32)>,
+    image_hash: Option<[u8; 32]>,
+    missing: usize,
+    search: String,
+}
+
+impl Prepared {
+    fn new(mut payload: Payload) -> Option<Self> {
+        let mut prepared = Self {
+            category: Category::Text,
+            bytes: 0,
+            thumbnail: None,
+            image_dimensions: None,
+            image_hash: None,
+            missing: 0,
+            search: String::new(),
+            payload: Payload::Text(String::new()),
+        };
+        match &mut payload {
+            Payload::Text(text) => {
+                prepared.category = text_category(text);
+                prepared.bytes = text.capacity();
+                prepared.search = text.to_lowercase();
+            }
+            Payload::Files(paths) => {
+                prepared.category = Category::Files;
+                prepared.bytes = paths.iter().map(|path| path.capacity()).sum::<usize>()
+                    + paths.capacity() * std::mem::size_of::<PathBuf>();
+                prepared.missing = missing_paths(paths);
+                prepared.search = paths
+                    .iter()
+                    .map(|path| path.to_string_lossy().to_lowercase())
+                    .collect::<Vec<_>>()
+                    .join("\0");
+            }
+            Payload::Image(formats) => {
+                prepared.category = Category::Images;
+                let mut image = None;
+                formats.retain(|format| {
+                    let Some(decoded) = decode_image(format) else {
+                        return false;
+                    };
+                    if image.is_none() {
+                        image = Some(decoded);
+                    }
+                    true
+                });
+                let image = image?.into_rgba8();
+                let dimensions = image.dimensions();
+                prepared.image_hash = Some(
+                    Sha256::new()
+                        .chain_update(dimensions.0.to_le_bytes())
+                        .chain_update(dimensions.1.to_le_bytes())
+                        .chain_update(image.as_raw())
+                        .finalize()
+                        .into(),
+                );
+                prepared.image_dimensions = Some(dimensions);
+                if formats.iter().all(|format| format.kind == ImageKind::Png) {
+                    formats.push(native::ImageFormat {
+                        kind: ImageKind::DibV5,
+                        bytes: dib_v5(&image),
+                    });
+                }
+                if !formats.iter().any(|format| format.kind == ImageKind::Dib) {
+                    formats.push(native::ImageFormat {
+                        kind: ImageKind::Dib,
+                        bytes: classic_dib(&image)?,
+                    });
+                }
+                let thumbnail = DynamicImage::ImageRgba8(image)
+                    .thumbnail(320, 100)
+                    .into_rgba8();
+                prepared.bytes = formats
+                    .iter()
+                    .map(|format| format.bytes.capacity())
+                    .sum::<usize>()
+                    + thumbnail.as_raw().capacity();
+                prepared.thumbnail = Some(thumbnail);
+            }
+        }
+        prepared.bytes += prepared.search.capacity();
+        prepared.payload = payload;
+        Some(prepared)
+    }
+
+    fn matches(&self, category: Category, query: &str) -> bool {
+        (category == Category::All || category == self.category)
+            && (query.is_empty() || self.search.contains(query))
+    }
+
+    fn same_content(&self, other: &Self) -> bool {
+        match (&self.payload, &other.payload) {
+            (Payload::Text(a), Payload::Text(b)) => a == b,
+            (Payload::Files(a), Payload::Files(b)) => a == b,
+            (Payload::Image(_), Payload::Image(_)) => self.image_hash == other.image_hash,
+            _ => false,
+        }
+    }
+}
+
+fn text_category(text: &str) -> Category {
+    let text = text.trim();
+    let is_link = !text.contains(char::is_whitespace)
+        && url::Url::parse(text).is_ok_and(|url| {
+            matches!(url.scheme(), "http" | "https") && text.split_once("://").is_some()
+        });
+    if is_link {
+        Category::Links
+    } else {
+        Category::Text
+    }
+}
+
+fn missing_paths(paths: &[PathBuf]) -> usize {
+    paths
+        .iter()
+        .filter(|path| matches!(path.try_exists(), Ok(false)))
+        .count()
+}
+
+fn decode_image(format: &native::ImageFormat) -> Option<DynamicImage> {
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    if format.kind == ImageKind::Png {
+        let mut reader = ImageReader::with_format(Cursor::new(&format.bytes), ImageFormat::Png);
+        reader.limits(limits);
+        return reader.decode().ok();
+    }
+    let dib = &format.bytes;
+    let field = |offset| {
+        Some(u32::from_le_bytes(
+            dib.get(offset..offset + 4)?.try_into().ok()?,
+        ))
+    };
+    let mut decoder = if matches!(field(0), Some(108 | 124)) && field(16) == Some(3) {
+        // V4/V5 keep bit masks inside the DIB header. Give the decoder an explicit pixel
+        // offset because its headerless mode skips the masks again for these variants.
+        let size = 14 + dib.len() as u32;
+        let offset = (14 + field(0)?).checked_add(field(32)?.checked_mul(4)?)?;
+        if offset >= size {
+            return None;
+        }
+        let mut bmp = Vec::with_capacity(size as usize);
+        bmp.extend(b"BM");
+        for value in [size, 0, offset] {
+            bmp.extend(value.to_le_bytes());
+        }
+        bmp.extend_from_slice(dib);
+        BmpDecoder::new(Cursor::new(Cow::Owned(bmp))).ok()?
+    } else {
+        BmpDecoder::new_without_file_header(Cursor::new(Cow::Borrowed(dib.as_slice()))).ok()?
+    };
+    decoder.set_limits(limits).ok()?;
+    let (width, height) = decoder.dimensions();
+    if u64::from(width) * u64::from(height) * 4 > 64 * 1024 * 1024 {
+        return None;
+    }
+    DynamicImage::from_decoder(decoder).ok()
+}
+
+fn dib_v5(image: &RgbaImage) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(124 + image.as_raw().len());
+    for field in [
+        124u32, // BITMAPV5HEADER size
+        image.width(),
+        (-(image.height() as i32)) as u32, // Top-down rows
+        1 | (32 << 16),                    // Planes and bits per pixel
+        3,                                 // BI_BITFIELDS
+        image.as_raw().len() as u32,
+        0,
+        0,
+        0,
+        0,
+        0x00ff0000,
+        0x0000ff00,
+        0x000000ff,
+        0xff000000,
+        0x73524742, // LCS_sRGB
+    ] {
+        bytes.extend(field.to_le_bytes());
+    }
+    bytes.resize(124, 0);
+    for [r, g, b, a] in image.pixels().map(|pixel| pixel.0) {
+        bytes.extend([b, g, r, a]);
+    }
+    bytes
+}
+
+fn classic_dib(image: &RgbaImage) -> Option<Vec<u8>> {
+    let rgb = DynamicImage::ImageRgba8(image.clone()).into_rgb8();
+    let mut bmp = Vec::new();
+    BmpEncoder::new(&mut bmp)
+        .encode(
+            rgb.as_raw(),
+            rgb.width(),
+            rgb.height(),
+            image::ExtendedColorType::Rgb8,
+        )
+        .ok()?;
+    Some(bmp.split_off(14))
+}
+
+struct Entry {
+    id: usize,
+    pinned: bool,
+    data: Prepared,
+    thumbnail: Option<Arc<RenderImage>>,
+}
+
+#[derive(Default)]
+struct History {
+    entries: Vec<Entry>,
+    next_id: usize,
+}
+
+impl History {
+    fn insert(&mut self, mut data: Prepared, max_items: usize, max_bytes: usize) -> bool {
+        if let Some(index) = self
+            .entries
+            .iter()
+            .position(|entry| entry.data.same_content(&data))
+        {
+            let mut entry = self.entries.remove(index);
+            entry.data.missing = data.missing;
+            self.entries.insert(0, entry);
+            return true;
+        }
+
+        let pinned = self.entries.iter().filter(|entry| entry.pinned);
+        if pinned.clone().count() >= max_items
+            || pinned.map(|entry| entry.data.bytes).sum::<usize>() + data.bytes > max_bytes
+        {
+            return false;
+        }
+        let mut bytes = self
+            .entries
+            .iter()
+            .map(|entry| entry.data.bytes)
+            .sum::<usize>()
+            + data.bytes;
+        while self.entries.len() >= max_items || bytes > max_bytes {
+            let oldest = self
+                .entries
+                .iter()
+                .rposition(|entry| !entry.pinned)
+                .unwrap();
+            bytes -= self.entries.remove(oldest).data.bytes;
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        let thumbnail = data.thumbnail.take().map(render_image);
+        self.entries.insert(
+            0,
+            Entry {
+                id,
+                pinned: false,
+                data,
+                thumbnail,
+            },
+        );
+        true
+    }
+}
+
+pub(super) struct Clipboard {
+    watch: Option<Rc<Watch>>,
+    capture_epoch: u64,
+    paused: bool,
+    history: History,
+    category: Category,
+    search: Entity<TextInput>,
+    scroll: ScrollHandle,
+    clear_until: Option<Instant>,
+    status: Option<&'static str>,
+    status_timer: Option<Task<()>>,
+    paste_task: Option<Task<()>>,
+    pub(super) dismissed: bool,
+}
+
+impl Clipboard {
+    pub(super) fn new(enabled: bool, window: &mut Window, cx: &mut Context<Notch>) -> Self {
+        let search = cx.new(|cx| TextInput::new("clipboard-search", "Search history", cx));
+        cx.subscribe(&search, |notch, _, _: &TextChanged, cx| {
+            notch.clipboard.scroll.set_offset(point(px(0.), px(0.)));
+            cx.notify();
+        })
+        .detach();
+        let watch = match Watch::register(window, enabled) {
+            Ok((watch, changes)) => {
+                cx.spawn_in(window, async move |notch, cx| {
+                    let executor = cx.background_executor().clone();
+                    while changes.recv().await.is_ok() {
+                        let Ok(epoch) = notch.update(cx, |notch, _| notch.clipboard.capture_epoch)
+                        else {
+                            return;
+                        };
+                        for attempt in 0..4 {
+                            let Ok(read) = notch.update(cx, |notch, _| {
+                                let clipboard = &notch.clipboard;
+                                clipboard
+                                    .watch
+                                    .as_ref()
+                                    .filter(|_| clipboard.capture_epoch == epoch)
+                                    .map_or(Ok(None), |watch| watch.read())
+                            }) else {
+                                return;
+                            };
+                            match read {
+                                Ok(Some(payload)) => {
+                                    let prepared =
+                                        executor.spawn(async move { Prepared::new(payload) }).await;
+                                    if let Some(prepared) = prepared {
+                                        let _ = notch.update(cx, |notch, cx| {
+                                            if notch.clipboard.capture_epoch == epoch {
+                                                if !notch
+                                                    .clipboard
+                                                    .history
+                                                    .insert(prepared, MAX_ITEMS, MAX_BYTES)
+                                                {
+                                                    notch.clipboard_message(
+                                                        "Clipboard history is full",
+                                                        cx,
+                                                    );
+                                                }
+                                                cx.notify();
+                                            }
+                                        });
+                                    }
+                                    break;
+                                }
+                                Ok(None) => break,
+                                Err(_) if attempt < 3 => {
+                                    executor.timer(Duration::from_millis(35)).await
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                })
+                .detach();
+                Some(watch)
+            }
+            Err(error) => {
+                eprintln!("Failed to start clipboard history: {error}");
+                None
+            }
+        };
+        Self {
+            watch,
+            capture_epoch: 0,
+            paused: false,
+            history: History::default(),
+            category: Category::All,
+            search,
+            scroll: ScrollHandle::new(),
+            clear_until: None,
+            status: None,
+            status_timer: None,
+            paste_task: None,
+            dismissed: false,
+        }
+    }
+
+    pub(super) fn sync_capture(&mut self, visible: bool) {
+        if let Some(watch) = &self.watch {
+            if watch.set_enabled(visible && !self.paused) {
+                self.capture_epoch += 1;
+            }
+        }
+    }
+}
+
+impl Notch {
+    pub(super) fn clipboard_opened(&mut self, cx: &mut Context<Self>) {
+        if let Some(watch) = &self.clipboard.watch {
+            watch.remember_foreground();
+        }
+        let paths: Vec<_> = self
+            .clipboard
+            .history
+            .entries
+            .iter()
+            .filter_map(|entry| {
+                if let Payload::Files(paths) = &entry.data.payload {
+                    Some((entry.id, paths.clone()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if paths.is_empty() {
+            return;
+        }
+        let check = cx.background_executor().spawn(async move {
+            paths
+                .into_iter()
+                .map(|(id, paths)| (id, missing_paths(&paths)))
+                .collect::<Vec<_>>()
+        });
+        cx.spawn(async move |notch, cx| {
+            let counts = check.await;
+            let _ = notch.update(cx, |notch, cx| {
+                for (id, count) in counts {
+                    if let Some(entry) = notch
+                        .clipboard
+                        .history
+                        .entries
+                        .iter_mut()
+                        .find(|entry| entry.id == id)
+                    {
+                        entry.data.missing = count;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn clipboard_message(&mut self, message: &'static str, cx: &mut Context<Self>) {
+        self.clipboard.clear_until = None;
+        self.clipboard.status = Some(message);
+        self.clipboard.status_timer = Some(cx.spawn(async move |notch, cx| {
+            cx.background_executor().timer(CLEAR_TIMEOUT).await;
+            let _ = notch.update(cx, |notch, cx| {
+                notch.clipboard.status = None;
+                notch.clipboard.clear_until = None;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn clear_clipboard_history(&mut self, cx: &mut Context<Self>) {
+        if self
+            .clipboard
+            .clear_until
+            .take()
+            .is_some_and(|until| Instant::now() < until)
+        {
+            self.clipboard.capture_epoch += 1;
+            if let Some(watch) = &self.clipboard.watch {
+                watch.discard_pending();
+            }
+            self.clipboard.history.entries.retain(|entry| entry.pinned);
+            self.clipboard.scroll.set_offset(point(px(0.), px(0.)));
+            self.clipboard_message("Unpinned items cleared", cx);
+        } else {
+            self.clipboard_message("Click Clear again to remove unpinned items", cx);
+            self.clipboard.clear_until = Some(Instant::now() + CLEAR_TIMEOUT);
+        }
+    }
+
+    fn restore_clipboard(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mode != Mode::Expanded(Some(Page::Clipboard)) || self.clipboard.paste_task.is_some()
+        {
+            return;
+        }
+        let Some(entry) = self
+            .clipboard
+            .history
+            .entries
+            .iter()
+            .find(|entry| entry.id == id)
+        else {
+            return;
+        };
+        let Some(watch) = self.clipboard.watch.clone() else {
+            return;
+        };
+        if watch.restore(&entry.data.payload).is_err() {
+            self.clipboard_message("Couldn't restore the clipboard item", cx);
+            return;
+        }
+        let Some(target) = watch.focus_paste_target() else {
+            self.clipboard_message("Copied. Paste manually.", cx);
+            return;
+        };
+        if let Some(pasted) = watch.paste(&target) {
+            self.clipboard_paste_finished(pasted, window, cx);
+            return;
+        }
+        self.clipboard.paste_task = Some(cx.spawn_in(window, async move |notch, cx| {
+            let executor = cx.background_executor().clone();
+            let mut pasted = false;
+            for _ in 0..8 {
+                executor.timer(Duration::from_millis(15)).await;
+                if let Some(result) = watch.paste(&target) {
+                    pasted = result;
+                    break;
+                }
+            }
+            let _ = notch.update_in(cx, |notch, window, cx| {
+                notch.clipboard.paste_task.take();
+                notch.clipboard_paste_finished(pasted, window, cx);
+            });
+        }));
+    }
+
+    fn clipboard_paste_finished(
+        &mut self,
+        pasted: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if pasted && self.mode == Mode::Expanded(Some(Page::Clipboard)) {
+            window.blur(cx);
+            self.clipboard.dismissed = true;
+            self.hovered = false;
+            self.set_mode(self.hover_mode(), cx);
+        } else if !pasted {
+            self.clipboard_message("Copied. Paste manually.", cx);
+        }
+    }
+
+    pub(super) fn clipboard_panel(
+        &self,
+        width: f32,
+        height: f32,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let clipboard = &self.clipboard;
+        let body_width = (width - 2.0 * PAGE_ARROW_WIDTH).max(1.0);
+        let query = clipboard.search.read(cx).value().trim().to_lowercase();
+        let entries: Vec<_> = clipboard
+            .history
+            .entries
+            .iter()
+            .filter(|entry| entry.data.matches(clipboard.category, &query))
+            .collect();
+        let filters =
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(3.))
+                .children(Category::OPTIONS.into_iter().map(|(category, label)| {
+                    button(label, clipboard.category == category).on_click(cx.listener(
+                        move |notch, _, _, cx| {
+                            notch.clipboard.category = category;
+                            notch.clipboard.scroll.set_offset(point(px(0.), px(0.)));
+                            cx.notify();
+                        },
+                    ))
+                }));
+        let can_clear = clipboard.history.entries.iter().any(|entry| !entry.pinned);
+        let clear_armed = clipboard
+            .clear_until
+            .is_some_and(|until| Instant::now() < until);
+        div()
+            .id("clipboard-panel")
+            .w(px(body_width))
+            .h(px(height))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(px(7.))
+            .pb(px(10.))
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(filters)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(98.))
+                            .child(clipboard.search.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(3.))
+                            .child(
+                                button(
+                                    if clipboard.paused { "Resume" } else { "Pause" },
+                                    clipboard.paused,
+                                )
+                                .on_click(cx.listener(
+                                    |notch, _, _, cx| {
+                                        notch.clipboard.paused = !notch.clipboard.paused;
+                                        notch.clipboard.sync_capture(
+                                            notch.appearance.read(cx).page_visible(Page::Clipboard),
+                                        );
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .when(can_clear, |toolbar| {
+                                toolbar.child(button("Clear", clear_armed).on_click(cx.listener(
+                                    |notch, _, _, cx| {
+                                        notch.clear_clipboard_history(cx);
+                                    },
+                                )))
+                            }),
+                    ),
+            )
+            .when_some(clipboard.status, |panel, status| {
+                panel.child(
+                    div()
+                        .flex_none()
+                        .text_size(px(11.))
+                        .text_color(rgb(0xfacc80))
+                        .child(status),
+                )
+            })
+            .child(
+                div()
+                    .id("clipboard-list")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&clipboard.scroll)
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .when(entries.is_empty(), |list| {
+                        list.child(
+                            div()
+                                .m_auto()
+                                .text_size(px(12.))
+                                .text_color(rgb(0xadaeb3))
+                                .child(if clipboard.watch.is_none() {
+                                    "Clipboard history unavailable"
+                                } else if clipboard.history.entries.is_empty() && clipboard.paused {
+                                    "Clipboard capture paused"
+                                } else if clipboard.history.entries.is_empty() {
+                                    "Copied items will appear here"
+                                } else {
+                                    "No matching items"
+                                }),
+                        )
+                    })
+                    .children(
+                        entries
+                            .into_iter()
+                            .map(|entry| self.clipboard_row(entry, body_width, cx)),
+                    ),
+            )
+    }
+
+    fn clipboard_row(&self, entry: &Entry, body_width: f32, cx: &Context<Self>) -> Stateful<Div> {
+        let id = entry.id;
+        let kind = entry.data.category.kind();
+        let title = match &entry.data.payload {
+            Payload::Text(text) => text
+                .trim()
+                .chars()
+                .take(240)
+                .map(|ch| if ch.is_control() { ' ' } else { ch })
+                .collect(),
+            Payload::Files(paths) => file_title(paths),
+            Payload::Image(_) => entry
+                .data
+                .image_dimensions
+                .map_or_else(String::new, |(w, h)| format!("{w} × {h}")),
+        };
+        let title = if title.is_empty() {
+            "Whitespace".into()
+        } else {
+            title
+        };
+        let missing = entry.data.missing;
+        div()
+            .id(("clipboard-row", id))
+            .flex_none()
+            .flex()
+            .items_start()
+            .gap(px(3.))
+            .rounded_md()
+            .bg(rgb(0x222225))
+            .border_1()
+            .border_color(rgb(0x3d3d42))
+            .overflow_hidden()
+            .hover(|row| row.bg(rgb(0x34343c)).border_color(rgb(0x777384)))
+            .child(
+                div()
+                    .id(("paste-clipboard", id))
+                    .flex_1()
+                    .min_w_0()
+                    .p(px(7.))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |notch, _, window, cx| {
+                        notch.restore_clipboard(id, window, cx)
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(rgb(0xbabac3))
+                            .child(kind),
+                    )
+                    .child(div().truncate().text_size(px(13.)).child(title))
+                    .when_some(entry.thumbnail.clone(), |row, thumbnail| {
+                        let dimensions = thumbnail.size(0).map(|value| u32::from(value) as f32);
+                        let max_width = (body_width - 95.0).clamp(1.0, THUMBNAIL_WIDTH);
+                        let scale = (max_width / dimensions.width)
+                            .min(THUMBNAIL_HEIGHT / dimensions.height)
+                            .min(1.0);
+                        row.child(
+                            img(thumbnail)
+                                .mt(px(5.))
+                                .w(px(dimensions.width * scale))
+                                .h(px(dimensions.height * scale))
+                                .object_fit(ObjectFit::Fill),
+                        )
+                    })
+                    .when(missing != 0, |row| {
+                        row.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgb(0xfacc80))
+                                .child(format!("{missing} unavailable")),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .p(px(4.))
+                    .flex()
+                    .gap(px(3.))
+                    .child(
+                        button(if entry.pinned { "Unpin" } else { "Pin" }, entry.pinned).on_click(
+                            cx.listener(move |notch, _, _, cx| {
+                                if let Some(entry) = notch
+                                    .clipboard
+                                    .history
+                                    .entries
+                                    .iter_mut()
+                                    .find(|entry| entry.id == id)
+                                {
+                                    entry.pinned = !entry.pinned;
+                                    cx.notify();
+                                }
+                            }),
+                        ),
+                    )
+                    .child(
+                        button("×", false).on_click(cx.listener(move |notch, _, _, cx| {
+                            notch
+                                .clipboard
+                                .history
+                                .entries
+                                .retain(|entry| entry.id != id);
+                            cx.notify();
+                        })),
+                    ),
+            )
+    }
+}
+
+fn file_title(paths: &[PathBuf]) -> String {
+    let names = paths
+        .iter()
+        .take(3)
+        .map(|path| {
+            path.file_name()
+                .unwrap_or(path.as_os_str())
+                .to_string_lossy()
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    if paths.len() == 1 {
+        names
+    } else {
+        format!("{} items · {names}", paths.len())
+    }
+}
+
+fn button(label: &'static str, active: bool) -> Stateful<Div> {
+    div()
+        .id(label)
+        .flex_none()
+        .px(px(6.))
+        .h(px(23.))
+        .flex()
+        .items_center()
+        .cursor_pointer()
+        .rounded_md()
+        .text_size(px(11.))
+        .bg(rgb(if active { 0x565064 } else { 0x29292e }))
+        .hover(|button| button.bg(rgb(0x53525e)))
+        .child(label)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Category, History, ImageKind, PathBuf, Payload, Prepared, RgbaImage};
+    use super::{decode_image, dib_v5, native, text_category};
+    use image::{DynamicImage, ImageFormat, RgbImage};
+    use std::io::Cursor;
+
+    #[test]
+    fn filters_links_and_searches_text_and_file_paths() {
+        let link = Prepared::new(Payload::Text(" HTTPS://example.com/a ".into())).unwrap();
+        let sentence = Prepared::new(Payload::Text("Visit https://example.com".into())).unwrap();
+        let files =
+            Prepared::new(Payload::Files(vec![PathBuf::from("C:\\Demo\\Report.txt")])).unwrap();
+        assert!(link.matches(Category::Links, "example"));
+        assert!(!sentence.matches(Category::Links, "example"));
+        assert!(sentence.matches(Category::Text, "visit"));
+        assert!(files.matches(Category::Files, "report"));
+        assert_eq!(text_category("https://"), Category::Text);
+    }
+
+    #[test]
+    fn deduplicates_preserves_pins_and_evicts_oldest_unpinned() {
+        let mut history = History::default();
+        let text = |value: &str| Prepared::new(Payload::Text(value.into())).unwrap();
+        assert!(history.insert(text("aaaa"), 3, 24));
+        history.entries[0].pinned = true;
+        assert!(history.insert(text("bbbb"), 3, 24));
+        assert!(history.insert(text("aaaa"), 3, 24));
+        assert_eq!(history.entries.len(), 2);
+        assert_eq!(history.entries[0].id, 0);
+        assert!(history.entries[0].pinned);
+        assert!(history.insert(text("cccccccc"), 3, 24));
+        assert_eq!(
+            history
+                .entries
+                .iter()
+                .map(|entry| entry.id)
+                .collect::<Vec<_>>(),
+            [2, 0]
+        );
+        assert!(!history.insert(text("ddddddddd"), 3, 24));
+        assert!(!history.insert(text("e"), 1, 24));
+        assert_eq!(history.entries.len(), 2);
+    }
+
+    #[test]
+    fn bitmap_round_trips_color_alpha_and_row_order() {
+        let image = RgbaImage::from_raw(1, 2, vec![2, 4, 8, 16, 32, 64, 128, 255]).unwrap();
+        let format = native::ImageFormat {
+            kind: ImageKind::DibV5,
+            bytes: dib_v5(&image),
+        };
+        assert_eq!(decode_image(&format).unwrap().into_rgba8(), image);
+    }
+
+    #[test]
+    fn prepares_a_png_only_clipboard_with_a_windows_bitmap_fallback() {
+        let image = RgbaImage::from_pixel(3, 2, image::Rgba([12, 64, 128, 255]));
+        let mut png = Cursor::new(Vec::new());
+        DynamicImage::ImageRgba8(image.clone())
+            .write_to(&mut png, ImageFormat::Png)
+            .unwrap();
+        let prepared = Prepared::new(Payload::Image(vec![native::ImageFormat {
+            kind: ImageKind::Png,
+            bytes: png.into_inner(),
+        }]))
+        .unwrap();
+        assert!(prepared.matches(Category::Images, ""));
+        assert_eq!(prepared.image_dimensions, Some((3, 2)));
+        let Payload::Image(formats) = prepared.payload else {
+            panic!("expected image formats");
+        };
+        assert_eq!(formats.len(), 3);
+        assert!(formats[1].kind == ImageKind::DibV5);
+        assert_eq!(decode_image(&formats[1]).unwrap().into_rgba8(), image);
+        assert!(formats[2].kind == ImageKind::Dib);
+    }
+
+    #[test]
+    fn reads_a_classic_clipboard_dib() {
+        let image = RgbImage::from_pixel(3, 2, image::Rgb([12, 64, 128]));
+        let mut bmp = Cursor::new(Vec::new());
+        DynamicImage::ImageRgb8(image.clone())
+            .write_to(&mut bmp, ImageFormat::Bmp)
+            .unwrap();
+        let format = native::ImageFormat {
+            kind: ImageKind::Dib,
+            bytes: bmp.into_inner().split_off(14),
+        };
+        assert_eq!(decode_image(&format).unwrap().into_rgb8(), image);
+    }
+}

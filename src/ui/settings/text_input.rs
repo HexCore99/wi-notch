@@ -2,9 +2,9 @@ use std::ops::Range;
 
 use gpui::{prelude::*, *};
 
-pub(super) struct TextChanged;
+pub(in crate::ui) struct TextChanged;
 
-pub(super) struct TextInput {
+pub(in crate::ui) struct TextInput {
     id: &'static str,
     placeholder: &'static str,
     focus: FocusHandle,
@@ -18,7 +18,11 @@ pub(super) struct TextInput {
 impl EventEmitter<TextChanged> for TextInput {}
 
 impl TextInput {
-    pub(super) fn new(id: &'static str, placeholder: &'static str, cx: &mut Context<Self>) -> Self {
+    pub(in crate::ui) fn new(
+        id: &'static str,
+        placeholder: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Self {
         Self {
             id,
             placeholder,
@@ -31,7 +35,7 @@ impl TextInput {
         }
     }
 
-    pub(super) fn value(&self) -> &str {
+    pub(in crate::ui) fn value(&self) -> &str {
         &self.value
     }
 

@@ -18,6 +18,7 @@ On builds with startup support, wi-notch opens when you sign in to Windows by de
 - **Notification center** — Preview incoming notifications, open their source apps, and dismiss individual notifications or clear Windows Notification Center in one action.
 - **Pomodoro** — Name your 25-minute focus sessions, take 5-minute breaks, and take a 15-minute break after every fourth round.
 - **Prayer times** — Look up cities offline and set reminders 10 minutes before a prayer or at its start. Calculation uses the Karachi method and Hanafi Asr, with Dhaka selected by default.
+- **Clipboard** — Search and filter copied text, links, images, and files. Click an item to paste it into the previous app. History lives in memory until wi-notch exits. Use **Pause** on the Clipboard page or hide the page in **Settings → General** to stop collecting new items.
 - **Customization** — Choose a display, adjust the notch position and appearance, customize animation timings and alert sounds, and reorder or hide pages.
 
 ## Windows notifications

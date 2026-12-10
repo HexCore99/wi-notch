@@ -1,6 +1,7 @@
 pub mod app_icons;
 pub mod audio;
 mod browser_toast;
+pub mod clipboard;
 pub mod display;
 pub mod file_drag;
 pub mod media;

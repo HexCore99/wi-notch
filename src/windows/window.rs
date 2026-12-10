@@ -71,10 +71,10 @@ pub fn cursor_in_client_bounds(window: &gpui::Window, bounds: gpui::Bounds<gpui:
     let Ok(hwnd) = window_hwnd(window) else {
         return false;
     };
-    let mut cursor = POINT::default();
-    if unsafe { GetCursorPos(&mut cursor) }.is_err()
-        || !unsafe { ScreenToClient(hwnd, &mut cursor) }.as_bool()
-    {
+    let Some(mut cursor) = cursor_screen_position() else {
+        return false;
+    };
+    if !unsafe { ScreenToClient(hwnd, &mut cursor) }.as_bool() {
         return false;
     }
     let scale = window.scale_factor();
@@ -82,6 +82,12 @@ pub fn cursor_in_client_bounds(window: &gpui::Window, bounds: gpui::Bounds<gpui:
         gpui::px(cursor.x as f32 / scale),
         gpui::px(cursor.y as f32 / scale),
     ))
+}
+
+pub fn cursor_screen_position() -> Option<POINT> {
+    let mut cursor = POINT::default();
+    unsafe { GetCursorPos(&mut cursor) }.ok()?;
+    Some(cursor)
 }
 
 pub(super) fn focus_app_window(app_id: &str) -> ::windows::core::Result<bool> {

@@ -656,7 +656,7 @@ fn decode_image(bytes: &[u8], max_dimension: u32) -> Option<DynamicImage> {
     reader.decode().ok()
 }
 
-fn render_image(mut pixels: RgbaImage) -> Arc<RenderImage> {
+pub(super) fn render_image(mut pixels: RgbaImage) -> Arc<RenderImage> {
     // GPUI stores render images in BGRA format.
     for pixel in pixels.pixels_mut() {
         pixel.0.swap(0, 2);

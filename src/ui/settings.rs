@@ -5,7 +5,7 @@ mod general;
 mod notifications;
 mod pomodoro;
 mod prayer;
-mod text_input;
+pub(super) mod text_input;
 mod update;
 
 use animation::AnimationPage;

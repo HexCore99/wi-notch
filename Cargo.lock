@@ -5382,7 +5382,7 @@ dependencies = [
 
 [[package]]
 name = "wi-notch"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "adhan",
  "async-channel",
@@ -5401,6 +5401,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "ureq",
+ "url",
  "windows 0.61.3",
  "windows-core 0.61.2",
  "windows-future 0.2.1",

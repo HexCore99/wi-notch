@@ -1,3 +1,4 @@
+mod clipboard;
 mod playback_wave;
 mod pomodoro;
 mod shelf;
@@ -31,6 +32,7 @@ use crate::windows::notifications::{
     Access, Listener, Snapshot, Toast, ToastKey, open_notification, read_artwork, read_icon,
 };
 use chrono::{DateTime, Local, NaiveDate, Utc};
+use clipboard::Clipboard;
 use gpui::{prelude::*, *};
 use playback_wave::{PEAK_INTERVAL, ReactiveWave, WaveFrame};
 use pomodoro::{PROMPT_HEIGHT, Pomodoro};
@@ -94,6 +96,7 @@ pub struct Notch {
     animation: Option<SizeAnimation>,
     closing_panel: Option<ClosingPanel>,
     page_switch: Option<(Instant, PageDirection, Page)>,
+    page_hover_hold: Option<Task<()>>,
     volume_stretch: f32,
     displays: Vec<Monitor>,
     _placement_watch: Task<()>,
@@ -113,6 +116,7 @@ pub struct Notch {
     prayer_banner: Option<(PrayerReminder, Instant)>,
     pomodoro: Pomodoro,
     shelf: Shelf,
+    clipboard: Clipboard,
     volume_feedback: VolumeFeedback,
     volume_keys: Option<VolumeKeyWatch>,
     notifications: Notifications,
@@ -126,9 +130,11 @@ pub struct Notch {
 impl Notch {
     pub fn surface_size(compact_height: f32, screen: Size<Pixels>) -> Size<Pixels> {
         size(
-            px(SHELF_WIDTH + SURFACE_PADDING).min(screen.width),
+            px(SHELF_WIDTH.max(clipboard::WIDTH) + SURFACE_PADDING).min(screen.width),
             px(compact_height + TOOLBAR_HEIGHT + MAX_LIST_HEIGHT + PROMPT_HEIGHT)
-                .max(px(compact_height + shelf::MAX_BODY_HEIGHT + PROMPT_HEIGHT))
+                .max(px(compact_height
+                    + shelf::MAX_BODY_HEIGHT.max(clipboard::BODY_HEIGHT)
+                    + PROMPT_HEIGHT))
                 .min(screen.height),
         )
     }
@@ -172,6 +178,8 @@ impl Notch {
             if !shelf_visible {
                 this.finish_shelf_intake(false, cx);
             }
+            this.clipboard
+                .sync_capture(appearance.read(cx).page_visible(Page::Clipboard));
             this.sync_prayer_settings(cx);
             this.sync_pomodoro_reminder(cx);
             this.sync_idle_policy(cx);
@@ -343,6 +351,11 @@ impl Notch {
             }
             Err(error) => eprintln!("Failed to register the File Shelf drop target: {error}"),
         }
+        let clipboard = Clipboard::new(
+            appearance.read(cx).page_visible(Page::Clipboard),
+            window,
+            cx,
+        );
         let mut notch = Self {
             width,
             height,
@@ -358,6 +371,7 @@ impl Notch {
             animation: None,
             closing_panel: None,
             page_switch: None,
+            page_hover_hold: None,
             volume_stretch: 0.0,
             displays,
             _placement_watch: placement_watch,
@@ -377,6 +391,7 @@ impl Notch {
             prayer_banner: None,
             pomodoro: Pomodoro::default(),
             shelf,
+            clipboard,
             volume_feedback: VolumeFeedback::default(),
             volume_keys: VolumeKeyWatch::start()
                 .inspect_err(|error| eprintln!("Failed to watch volume keys: {error}"))
@@ -438,6 +453,9 @@ impl Notch {
             _ => None,
         };
         self.mode = mode;
+        if mode == Mode::Expanded(Some(Page::Clipboard)) {
+            self.clipboard_opened(cx);
+        }
         if mode != Mode::Compact {
             self.reactive_wave = ReactiveWave::default();
         }
@@ -448,6 +466,9 @@ impl Notch {
         }
         if !matches!(mode, Mode::Expanded(_)) && self.closing_panel.is_none() {
             self.page_switch = None;
+        }
+        if !matches!(mode, Mode::Expanded(_)) {
+            self.page_hover_hold = None;
         }
         if !matches!(mode, Mode::Preview(_)) {
             self.preview_timeout = None;
@@ -641,6 +662,26 @@ impl Notch {
         };
         self.page = Some(page);
         self.page_switch = Some((Instant::now(), direction, previous));
+        // A narrower page can resize out from under the arrow the user just clicked.
+        // Keep the page open until the pointer moves, even outside the new window region.
+        self.page_hover_hold = crate::windows::window::cursor_screen_position().map(|anchor| {
+            cx.spawn(async move |notch, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(50))
+                        .await;
+                    if !crate::windows::window::cursor_screen_position().is_some_and(|cursor| {
+                        cursor.x.abs_diff(anchor.x) <= 3 && cursor.y.abs_diff(anchor.y) <= 3
+                    }) {
+                        break;
+                    }
+                }
+                let _ = notch.update(cx, |notch, cx| {
+                    notch.page_hover_hold = None;
+                    cx.notify();
+                });
+            })
+        });
         self.set_mode(Mode::Expanded(self.page), cx);
     }
 
@@ -672,10 +713,10 @@ impl Notch {
             .justify_center()
             .rounded_md()
             .text_size(px(20.0))
-            .text_color(rgb(0xb6b4bf))
+            .text_color(rgb(0xffffff))
             .opacity(opacity)
             .cursor_pointer()
-            .hover(|arrow| arrow.bg(rgba(0xffffff20)).text_color(rgb(0xffffff)))
+            .hover(|arrow| arrow.bg(rgba(0xffffff20)))
             .child(icon)
             .on_click(cx.listener(move |this, _, _, cx| this.switch_page(direction, cx)))
     }
@@ -1025,6 +1066,7 @@ mod tests {
             Page::Music,
             Page::Pomodoro,
             Page::FileShelf,
+            Page::Clipboard,
         ];
         assert_eq!(
             Page::Music.neighbor(PageDirection::Left, &settings),
@@ -1036,10 +1078,10 @@ mod tests {
         );
         assert_eq!(
             Page::PrayerTimes.neighbor(PageDirection::Left, &settings),
-            Some(Page::FileShelf)
+            Some(Page::Clipboard)
         );
         assert_eq!(
-            Page::FileShelf.neighbor(PageDirection::Right, &settings),
+            Page::Clipboard.neighbor(PageDirection::Right, &settings),
             Some(Page::PrayerTimes)
         );
     }
@@ -1048,6 +1090,7 @@ mod tests {
     fn page_arrows_skip_hidden_pages_in_both_directions() {
         let mut settings = AppearanceSettings::default();
         settings.toggle_page_visibility(Page::FileShelf);
+        settings.toggle_page_visibility(Page::Clipboard);
         settings.toggle_page_visibility(Page::PrayerTimes);
         assert_eq!(
             Page::Music.neighbor(PageDirection::Right, &settings),
@@ -1111,6 +1154,7 @@ impl Notch {
             .unwrap_or_else(|| window.viewport_size());
         let surface = Self::surface_size(self.compact_size.1, screen);
         let shelf_width = f32::from(screen.width).min(SHELF_WIDTH);
+        let clipboard_width = f32::from(screen.width).min(clipboard::WIDTH);
         let update_banner = self.update_banner(now, cx);
         let pomodoro_prompt = self.pomodoro.awaiting_choice();
         let prompt_height = if pomodoro_prompt { PROMPT_HEIGHT } else { 0.0 };
@@ -1121,7 +1165,11 @@ impl Notch {
             Mode::Collapsed => Some(COLLAPSED_SIZE),
             _ => None,
         };
-        let window_hovered = if self.mode == Mode::Expanded(Some(Page::FileShelf)) {
+        let window_hovered = if self.clipboard.dismissed
+            || matches!(
+                self.mode,
+                Mode::Expanded(Some(Page::FileShelf | Page::Clipboard))
+            ) {
             crate::windows::window::cursor_in_client_bounds(
                 window,
                 self.visible_bounds(surface.width),
@@ -1129,8 +1177,12 @@ impl Notch {
         } else {
             window.is_window_hovered()
         };
-        let hovered = update_banner.is_none()
-            && window_hovered
+        if self.clipboard.dismissed && !window_hovered {
+            self.clipboard.dismissed = false;
+        }
+        let hovered = !self.clipboard.dismissed
+            && update_banner.is_none()
+            && (window_hovered || self.page_hover_hold.is_some())
             && resting_size.is_none_or(|(width, height)| {
                 // During a resize, only the centered resting area should open the player.
                 let width = width.min(self.width);
@@ -1191,6 +1243,7 @@ impl Notch {
             .shelf
             .body_height(shelf_width)
             .min((screen_height - panel_top).max(0.0));
+        let clipboard_height = clipboard::BODY_HEIGHT.min((screen_height - panel_top).max(0.0));
         let volume = self.volume_feedback.frame(now);
         let standalone_reminder = self.prayer_banner.filter(|_| {
             !pomodoro_prompt
@@ -1222,6 +1275,9 @@ impl Notch {
                 Mode::Expanded(Some(Page::FileShelf)) => {
                     (shelf_width, self.compact_size.1 + shelf_height)
                 }
+                Mode::Expanded(Some(Page::Clipboard)) => {
+                    (clipboard_width, self.compact_size.1 + clipboard_height)
+                }
                 Mode::Expanded(Some(_)) => EXPANDED_SIZE,
                 Mode::Expanded(None) => (EXPANDED_SIZE.0, self.compact_size.1),
                 Mode::Notifications => (
@@ -1232,7 +1288,12 @@ impl Notch {
             }
         };
         let target = (
-            if pomodoro_prompt && self.mode != Mode::Expanded(Some(Page::FileShelf)) {
+            if pomodoro_prompt
+                && !matches!(
+                    self.mode,
+                    Mode::Expanded(Some(Page::FileShelf | Page::Clipboard))
+                )
+            {
                 EXPANDED_SIZE.0
             } else {
                 target.0
@@ -1325,6 +1386,8 @@ impl Notch {
                 toolbar_height + list_height
             } else if visible_page == Some(Page::FileShelf) {
                 shelf_height
+            } else if visible_page == Some(Page::Clipboard) {
+                clipboard_height
             } else {
                 EXPANDED_SIZE.1 - self.compact_size.1
             };
@@ -1611,6 +1674,17 @@ impl Notch {
                 |notch| {
                     notch.child(
                         self.shelf_panel(shelf_width, shelf_height, cx)
+                            .relative()
+                            .left(page_offset)
+                            .opacity(content_opacity),
+                    )
+                },
+            )
+            .when(
+                visible_page == Some(Page::Clipboard) && page_body_visible,
+                |notch| {
+                    notch.child(
+                        self.clipboard_panel(clipboard_width, clipboard_height, cx)
                             .relative()
                             .left(page_offset)
                             .opacity(content_opacity),
