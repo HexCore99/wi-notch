@@ -1,0 +1,787 @@
+use std::{
+    collections::HashSet,
+    fs, io,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+use gpui::{prelude::*, *};
+
+use super::{ClosingPanel, Mode, Notch, PAGE_ARROW_WIDTH, Page, render_icon_pixels};
+use crate::windows::app_icons::read_file_icon;
+use crate::windows::file_drag::{self, DropEvent, DropState, TransferMode};
+
+pub(super) const SHELF_WIDTH: f32 = 460.0;
+const TILE_HEIGHT: f32 = 82.0;
+const GAP: f32 = 6.0;
+const HEADER_AND_FOOTER: f32 = 64.0;
+const REFRESH_INTERVAL: Duration = Duration::from_millis(750);
+pub(super) const MAX_BODY_HEIGHT: f32 = HEADER_AND_FOOTER + 3.0 * TILE_HEIGHT + 2.0 * GAP;
+
+const MUTED: u32 = 0xb6b4bf;
+const ACCENT: u32 = 0xa6e6e1;
+
+struct FileIcon {
+    folder: bool,
+    image: Option<Arc<RenderImage>>,
+}
+
+struct Item {
+    id: usize,
+    path: PathBuf,
+    icon: Option<FileIcon>,
+}
+
+#[derive(Default)]
+pub(super) struct Shelf {
+    items: Vec<Item>,
+    selected: HashSet<usize>,
+    next_id: usize,
+    refreshing: bool,
+    mode: TransferMode,
+    status: Option<&'static str>,
+    pub(super) native: Option<DropState>,
+    pub(super) incoming: Option<ClosingPanel>,
+    pub(super) gesture: Option<(Point<Pixels>, usize)>,
+    pub(super) dragging: bool,
+}
+
+impl Shelf {
+    fn add(&mut self, paths: Vec<PathBuf>) {
+        for path in paths {
+            if self
+                .items
+                .iter()
+                .any(|item| file_drag::same_path(&item.path, &path))
+            {
+                continue;
+            }
+            self.items.push(Item {
+                id: self.next_id,
+                path,
+                icon: None,
+            });
+            self.next_id += 1;
+        }
+    }
+
+    fn prune(&mut self, missing: &HashSet<usize>) {
+        self.items.retain(|item| !missing.contains(&item.id));
+        self.selected.retain(|id| !missing.contains(id));
+    }
+
+    fn select_all(&mut self) {
+        self.selected = self.items.iter().map(|item| item.id).collect();
+    }
+
+    fn select_only(&mut self, id: usize) {
+        self.selected.clear();
+        if self.items.iter().any(|item| item.id == id) {
+            self.selected.insert(id);
+        }
+    }
+
+    fn press_item(&mut self, id: usize, position: Point<Pixels>, ctrl: bool) {
+        self.status = None;
+        if ctrl {
+            self.gesture = None;
+            if !self.selected.remove(&id) {
+                self.selected.insert(id);
+            }
+        } else {
+            if !self.selected.contains(&id) {
+                self.select_only(id);
+            }
+            self.gesture = Some((position, id));
+        }
+    }
+
+    fn selected_paths(&self) -> Vec<(usize, PathBuf)> {
+        self.items
+            .iter()
+            .filter(|item| self.selected.contains(&item.id))
+            .map(|item| (item.id, item.path.clone()))
+            .collect()
+    }
+
+    fn columns(width: f32) -> usize {
+        let available = (width - PAGE_ARROW_WIDTH * 2.0).max(1.0);
+        ((available + GAP) / (78.0 + GAP)).floor().max(1.0) as usize
+    }
+
+    pub(super) fn body_height(&self, width: f32) -> f32 {
+        let rows = self.items.len().div_ceil(Self::columns(width)).clamp(1, 3);
+        HEADER_AND_FOOTER + rows as f32 * (TILE_HEIGHT + GAP) - GAP
+    }
+}
+
+fn path_is_missing(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+}
+
+fn crossed_drag_threshold(start: Point<Pixels>, position: Point<Pixels>) -> bool {
+    let delta = position - start;
+    delta.x.abs() >= px(5.0) || delta.y.abs() >= px(5.0)
+}
+
+fn load_file_icon(path: &Path, metadata: &fs::Metadata) -> FileIcon {
+    use std::os::windows::fs::FileTypeExt;
+
+    FileIcon {
+        folder: metadata.is_dir() || metadata.file_type().is_symlink_dir(),
+        image: read_file_icon(path).and_then(|pixels| render_icon_pixels(&pixels)),
+    }
+}
+
+impl Notch {
+    pub(super) fn shelf_drop(&mut self, event: DropEvent, window: &Window, cx: &mut Context<Self>) {
+        if !matches!(event, DropEvent::Entered) {
+            self.hovered = crate::windows::window::cursor_in_client_bounds(
+                window,
+                self.visible_bounds(window.viewport_size().width),
+            );
+        }
+        match event {
+            DropEvent::Entered if self.appearance.read(cx).page_visible(Page::FileShelf) => {
+                if self.shelf.incoming.is_none() {
+                    self.shelf.incoming = Some(ClosingPanel {
+                        mode: self.mode,
+                        calendar: self.calendar,
+                    });
+                    self.page_switch = None;
+                    self.set_mode(Mode::Expanded(Some(Page::FileShelf)), cx);
+                    self.closing_panel = None;
+                    self.calendar = None;
+                    cx.notify();
+                }
+            }
+            DropEvent::Left => self.finish_shelf_intake(false, cx),
+            DropEvent::Dropped(paths) if self.appearance.read(cx).page_visible(Page::FileShelf) => {
+                self.shelf.add(paths);
+                self.shelf.status = None;
+                self.finish_shelf_intake(true, cx);
+                self.refresh_shelf(cx);
+            }
+            _ => self.finish_shelf_intake(false, cx),
+        }
+    }
+
+    fn refresh_shelf(&mut self, cx: &mut Context<Self>) {
+        if self.shelf.refreshing || self.shelf.items.is_empty() {
+            return;
+        }
+        self.shelf.refreshing = true;
+        cx.spawn(async |this, cx| {
+            let executor = cx.background_executor().clone();
+            loop {
+                let Ok(items) = this.update(cx, |notch, _| {
+                    if notch.shelf.items.is_empty() {
+                        notch.shelf.refreshing = false;
+                    }
+                    notch
+                        .shelf
+                        .items
+                        .iter()
+                        .map(|item| (item.id, item.path.clone(), item.icon.is_none()))
+                        .collect::<Vec<_>>()
+                }) else {
+                    break;
+                };
+                if items.is_empty() {
+                    break;
+                }
+
+                let (missing, icons) = executor
+                    .spawn(async move {
+                        let mut missing = HashSet::new();
+                        let mut icons = Vec::new();
+                        for (id, path, needs_icon) in items {
+                            match fs::symlink_metadata(&path) {
+                                Ok(metadata) if needs_icon => {
+                                    icons.push((id, load_file_icon(&path, &metadata)))
+                                }
+                                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                                    missing.insert(id);
+                                }
+                                _ => {}
+                            }
+                        }
+                        (missing, icons)
+                    })
+                    .await;
+                if (!missing.is_empty() || !icons.is_empty())
+                    && this
+                        .update(cx, |notch, cx| {
+                            notch.shelf.prune(&missing);
+                            for (id, icon) in icons {
+                                if let Some(item) =
+                                    notch.shelf.items.iter_mut().find(|item| item.id == id)
+                                {
+                                    item.icon = Some(icon);
+                                }
+                            }
+                            cx.notify();
+                        })
+                        .is_err()
+                {
+                    break;
+                }
+                executor.timer(REFRESH_INTERVAL).await;
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn finish_shelf_intake(&mut self, accepted: bool, cx: &mut Context<Self>) {
+        let previous = self.shelf.incoming.take();
+        if accepted {
+            self.page = Some(Page::FileShelf);
+            self.set_mode(self.hover_mode(), cx);
+        } else if let Some(previous) = previous {
+            let mode = match previous.mode {
+                Mode::Expanded(_) => self.hover_mode(),
+                Mode::Preview(_) => self.hover_mode(),
+                mode => mode,
+            };
+            self.set_mode(mode, cx);
+            if matches!(mode, Mode::Expanded(_)) {
+                self.closing_panel = None;
+                self.calendar = previous.calendar;
+            }
+        } else {
+            return;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn shelf_pointer_tracking(cx: &Context<Self>) -> impl IntoElement {
+        let motion = cx.listener(Self::shelf_mouse_move);
+        let release = cx.listener(|notch, event: &MouseUpEvent, _, cx| {
+            if event.button == MouseButton::Left
+                && let Some((start, id)) = notch.shelf.gesture.take()
+            {
+                if !crossed_drag_threshold(start, event.position) {
+                    // A plain click selects one card. Starting a drag consumes the gesture
+                    // first, so an existing group is preserved for the transfer.
+                    notch.shelf.select_only(id);
+                    cx.notify();
+                }
+                if !notch.hovered && notch.mode == Mode::Expanded(Some(Page::FileShelf)) {
+                    notch.set_mode(notch.hover_mode(), cx);
+                }
+            }
+        });
+        // Track the captured pointer even when its first movement leaves the notch.
+        canvas(
+            |_, _, _| (),
+            move |_, (), window, _| {
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture {
+                        motion(event, window, cx);
+                    }
+                });
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture {
+                        release(event, window, cx);
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size(px(0.0))
+    }
+
+    fn shelf_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.shelf.gesture = None;
+            return;
+        }
+        let Some((start, _)) = &self.shelf.gesture else {
+            return;
+        };
+        if !crossed_drag_threshold(*start, event.position) {
+            return;
+        }
+        self.shelf.gesture = None;
+        let Some(native) = self.shelf.native.clone() else {
+            return;
+        };
+        let offered = self.shelf.selected_paths();
+        if offered.is_empty() {
+            return;
+        }
+        let mode = self.shelf.mode;
+        self.shelf.dragging = true;
+        self.shelf.status = None;
+        cx.spawn(async move |this, cx| {
+            let executor = cx.background_executor().clone();
+            let (available, mut missing) = executor
+                .spawn(async move {
+                    let mut available = Vec::new();
+                    let mut missing = HashSet::new();
+                    for (id, path) in offered {
+                        if path_is_missing(&path) {
+                            missing.insert(id);
+                        } else {
+                            available.push((id, path));
+                        }
+                    }
+                    (available, missing)
+                })
+                .await;
+            let paths = available
+                .iter()
+                .map(|(_, path)| path.clone())
+                .collect::<Vec<_>>();
+            let result = if paths.is_empty() {
+                Ok(false)
+            } else {
+                file_drag::drag(&paths, mode, &native)
+            };
+            if let Err(error) = &result {
+                eprintln!("File Shelf drag failed: {error}");
+            }
+            // Explorer can finish a transfer without reporting MOVE, or finish it later.
+            // Check the original paths now and let the regular refresh catch later changes.
+            if mode == TransferMode::Move {
+                missing = executor
+                    .spawn(async move {
+                        missing.extend(
+                            available
+                                .into_iter()
+                                .filter_map(|(id, path)| path_is_missing(&path).then_some(id)),
+                        );
+                        missing
+                    })
+                    .await;
+            }
+            let _ = this.update(cx, |notch, cx| {
+                notch.shelf.prune(&missing);
+                if result.is_err() {
+                    notch.shelf.status = Some("Windows couldn’t start the transfer.");
+                }
+                notch.end_shelf_drag(cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn end_shelf_drag(&mut self, cx: &mut Context<Self>) {
+        self.shelf.dragging = false;
+        if self.mode == Mode::Expanded(Some(Page::FileShelf)) {
+            self.set_mode(self.hover_mode(), cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn shelf_panel(&self, width: f32, height: f32, cx: &Context<Self>) -> Stateful<Div> {
+        let shelf = &self.shelf;
+        let body_width = (width - 2.0 * PAGE_ARROW_WIDTH).max(1.0);
+        let columns = Shelf::columns(width);
+        let card_width = ((body_width - (columns - 1) as f32 * GAP) / columns as f32).floor();
+        let can_drag = shelf.native.is_some() && !shelf.dragging && shelf.incoming.is_none();
+        let count = shelf.items.len();
+        let selected_count = shelf.selected.len();
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(4.0))
+            .h(px(26.0))
+            .flex_none()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(12.0))
+                    .truncate()
+                    .child("File Shelf"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(3.0))
+                    .items_center()
+                    .child(
+                        shelf_button("Copy", shelf.mode == TransferMode::Copy, !shelf.dragging)
+                            .on_click(cx.listener(|notch, _, _, cx| {
+                                if !notch.shelf.dragging {
+                                    notch.shelf.mode = TransferMode::Copy;
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child(
+                        shelf_button("Move", shelf.mode == TransferMode::Move, !shelf.dragging)
+                            .on_click(cx.listener(|notch, _, _, cx| {
+                                if !notch.shelf.dragging {
+                                    notch.shelf.mode = TransferMode::Move;
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .when(count > 0, |toolbar| {
+                        toolbar.child(
+                            shelf_button("Select all", selected_count == count, can_drag).on_click(
+                                cx.listener(move |notch, _, _, cx| {
+                                    if can_drag {
+                                        notch.shelf.select_all();
+                                        notch.shelf.status = None;
+                                        cx.notify();
+                                    }
+                                }),
+                            ),
+                        )
+                    })
+                    .child(
+                        shelf_button("Clear", false, count > 0 && !shelf.dragging).on_click(
+                            cx.listener(|notch, _, _, cx| {
+                                if !notch.shelf.dragging {
+                                    notch.shelf.items.clear();
+                                    notch.shelf.selected.clear();
+                                    notch.shelf.status = None;
+                                    cx.notify();
+                                }
+                            }),
+                        ),
+                    ),
+            );
+
+        let status = if shelf.native.is_none() {
+            "Windows drag and drop is unavailable.".into()
+        } else if shelf.incoming.is_some() {
+            "Drop to add to the shelf".into()
+        } else if shelf.dragging {
+            "Waiting for the drop to finish…".into()
+        } else if let Some(status) = shelf.status {
+            status.into()
+        } else if count == 0 {
+            "Files and folders stay available until wi-notch exits.".into()
+        } else if selected_count > 0 {
+            format!(
+                "{selected_count} selected · Drag to {}",
+                if shelf.mode == TransferMode::Copy {
+                    "copy"
+                } else {
+                    "move"
+                }
+            )
+        } else {
+            format!(
+                "{count} {} · Ctrl+click to select multiple",
+                if count == 1 { "item" } else { "items" }
+            )
+        };
+        let contents = div().flex().flex_wrap().gap(px(GAP)).children(
+            shelf
+                .items
+                .iter()
+                .map(|item| self.shelf_card(item, card_width, can_drag, cx)),
+        );
+        let incoming = shelf.incoming.is_some();
+        div()
+            .id("file-shelf")
+            .w(px(body_width))
+            .h(px(height))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .pt(px(4.0))
+            .gap(px(4.0))
+            .child(header)
+            .child(
+                div()
+                    .h(px((height - HEADER_AND_FOOTER).max(0.0)))
+                    .w_full()
+                    .flex_none()
+                    .relative()
+                    .child(if count == 0 {
+                        div()
+                            .id("file-shelf-empty")
+                            .size_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(if incoming { rgb(ACCENT) } else { rgb(0x39383d) })
+                            .text_color(if incoming { rgb(ACCENT) } else { rgb(MUTED) })
+                            .text_size(px(12.0))
+                            .child("Drop files or folders here")
+                    } else {
+                        div()
+                            .id("file-shelf-scroll")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .child(contents)
+                    })
+                    .when(incoming && count > 0, |grid| {
+                        grid.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(rgb(ACCENT))
+                                .bg(rgba(0x7adcd918)),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .text_size(px(10.0))
+                    .text_color(if incoming { rgb(ACCENT) } else { rgb(MUTED) })
+                    .truncate()
+                    .child(status),
+            )
+    }
+
+    fn shelf_card(
+        &self,
+        item: &Item,
+        width: f32,
+        can_drag: bool,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let name = item
+            .path
+            .file_name()
+            .unwrap_or(item.path.as_os_str())
+            .to_string_lossy()
+            .into_owned();
+        let id = item.id;
+        let selected = self.shelf.selected.contains(&id);
+        let file_icon = item.icon.as_ref();
+        let icon = if let Some(image) = file_icon.and_then(|icon| icon.image.clone()) {
+            div()
+                .size(px(36.0))
+                .child(img(image).size_full().object_fit(ObjectFit::Contain))
+        } else if file_icon.is_some_and(|icon| icon.folder) {
+            div()
+                .relative()
+                .w(px(31.0))
+                .h(px(23.0))
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .w(px(12.0))
+                        .h(px(7.0))
+                        .rounded_sm()
+                        .bg(rgb(0xe1a94e)),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(5.0))
+                        .bottom_0()
+                        .left_0()
+                        .right_0()
+                        .rounded_sm()
+                        .bg(rgb(0xffcb72)),
+                )
+        } else {
+            div()
+                .w(px(23.0))
+                .h(px(29.0))
+                .rounded_sm()
+                .bg(rgb(0xdce4f1))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(3.0))
+                .child(div().w(px(12.0)).h(px(2.0)).bg(rgb(0x8792a6)))
+                .child(div().w(px(12.0)).h(px(2.0)).bg(rgb(0x8792a6)))
+        };
+        div()
+            .id(("shelf-item", id))
+            .relative()
+            .w(px(width))
+            .h(px(TILE_HEIGHT))
+            .flex_none()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(if selected { ACCENT } else { 0x222226 }))
+            .bg(rgb(if selected { 0x224440 } else { 0x222226 }))
+            .hover(move |card| card.bg(rgb(if selected { 0x2c5652 } else { 0x2d2d33 })))
+            .child(
+                div()
+                    .id("drag-item")
+                    .size_full()
+                    .px(px(4.0))
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .items_center()
+                    .gap(px(5.0))
+                    .when(can_drag, |card| card.cursor(CursorStyle::OpenHand))
+                    .child(
+                        div()
+                            .size(px(36.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .text_center()
+                            .text_size(px(11.0))
+                            .truncate()
+                            .child(name),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |notch, event: &MouseDownEvent, _, cx| {
+                            if can_drag {
+                                notch
+                                    .shelf
+                                    .press_item(id, event.position, event.modifiers.control);
+                                cx.notify();
+                            }
+                        }),
+                    ),
+            )
+            .child(
+                div()
+                    .id("remove-item")
+                    .absolute()
+                    .top(px(2.0))
+                    .right(px(3.0))
+                    .size(px(18.0))
+                    .rounded_sm()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(rgb(MUTED))
+                    .cursor_pointer()
+                    .hover(|button| button.bg(rgb(0x414149)).text_color(rgb(0xffffff)))
+                    .child("×")
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |notch, _, _, cx| {
+                        if !notch.shelf.dragging {
+                            notch.shelf.items.retain(|item| item.id != id);
+                            notch.shelf.selected.remove(&id);
+                            notch.shelf.status = None;
+                            cx.notify();
+                        }
+                    })),
+            )
+    }
+}
+
+fn shelf_button(label: &'static str, selected: bool, enabled: bool) -> Stateful<Div> {
+    div()
+        .id(label)
+        .flex_none()
+        .rounded_md()
+        .px(px(6.0))
+        .py(px(3.0))
+        .text_size(px(10.0))
+        .bg(rgb(if selected { 0x224440 } else { 0x26262b }))
+        .text_color(rgb(if selected { ACCENT } else { 0xf0eff3 }))
+        .opacity(if enabled { 1.0 } else { 0.45 })
+        .when(enabled, |button| {
+            button
+                .cursor_pointer()
+                .hover(|button| button.bg(rgb(0x3c494b)))
+        })
+        .child(label)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_BODY_HEIGHT, SHELF_WIDTH, Shelf, path_is_missing};
+    use gpui::point;
+    use std::{collections::HashSet, fs, io, path::PathBuf};
+
+    #[test]
+    fn stages_each_path_once_and_clamps_height_to_three_rows() {
+        let mut shelf = Shelf::default();
+        let folder = PathBuf::from(r"C:\test\Folder");
+        shelf.add(vec![folder.clone(), PathBuf::from(r"c:\TEST\folder")]);
+        assert_eq!(shelf.items.len(), 1);
+        assert_eq!(shelf.items[0].path, folder);
+        let empty_row_height = shelf.body_height(SHELF_WIDTH);
+        shelf.add(
+            (0..50)
+                .map(|index| PathBuf::from(format!(r"C:\test\{index}.txt")))
+                .collect(),
+        );
+        assert_eq!(shelf.items.len(), 51);
+        assert!(empty_row_height < shelf.body_height(SHELF_WIDTH));
+        assert_eq!(shelf.body_height(SHELF_WIDTH), MAX_BODY_HEIGHT);
+    }
+
+    #[test]
+    fn select_all_and_control_click_determine_the_dragged_group() {
+        let mut shelf = Shelf::default();
+        let paths = (0..5)
+            .map(|id| PathBuf::from(format!(r"C:\test\{id}.txt")))
+            .collect::<Vec<_>>();
+        shelf.add(paths.clone());
+        shelf.select_all();
+        assert_eq!(
+            shelf.selected_paths(),
+            paths.iter().cloned().enumerate().collect::<Vec<_>>()
+        );
+
+        let position = point(gpui::px(0.0), gpui::px(0.0));
+        shelf.press_item(1, position, true);
+        shelf.press_item(3, position, true);
+        assert!(shelf.gesture.is_none());
+        shelf.press_item(2, position, false);
+        assert_eq!(shelf.gesture, Some((position, 2)));
+        assert_eq!(
+            shelf.selected_paths(),
+            [0, 2, 4].map(|id| (id, paths[id].clone()))
+        );
+
+        shelf.press_item(1, position, false);
+        assert_eq!(shelf.selected_paths(), vec![(1, paths[1].clone())]);
+        shelf.press_item(3, position, true);
+        shelf.press_item(4, position, true);
+        assert_eq!(
+            shelf.selected_paths(),
+            [1, 3, 4].map(|id| (id, paths[id].clone()))
+        );
+    }
+
+    #[test]
+    fn a_partial_move_only_removes_paths_confirmed_gone() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let relocated = directory.path().join("relocated.txt");
+        let retained = directory.path().join("retained.txt");
+        fs::write(&relocated, "moves")?;
+        fs::write(&retained, "stays")?;
+        let offered = vec![relocated.clone(), retained.clone()];
+        let mut shelf = Shelf::default();
+        shelf.add(offered.clone());
+        shelf.select_all();
+        assert!(offered.iter().all(|path| !path_is_missing(path)));
+        fs::rename(&relocated, directory.path().join("destination.txt"))?;
+        let missing: HashSet<_> = shelf
+            .items
+            .iter()
+            .filter(|item| path_is_missing(&item.path))
+            .map(|item| item.id)
+            .collect();
+        shelf.prune(&missing);
+        assert_eq!(shelf.items.len(), 1);
+        assert_eq!(shelf.items[0].path, retained);
+        assert_eq!(shelf.selected_paths(), vec![(1, retained)]);
+
+        fs::write(&relocated, "different file at the same path")?;
+        shelf.add(vec![relocated.clone()]);
+        shelf.prune(&missing);
+        assert_eq!(shelf.items.len(), 2);
+        assert_eq!(shelf.items[1].path, relocated);
+        assert_eq!(shelf.selected.len(), 1);
+        Ok(())
+    }
+}

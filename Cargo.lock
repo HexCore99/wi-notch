@@ -5385,6 +5385,7 @@ name = "wi-notch"
 version = "0.2.3"
 dependencies = [
  "adhan",
+ "async-channel",
  "base64 0.22.1",
  "chrono",
  "chrono-tz",
@@ -5401,6 +5402,7 @@ dependencies = [
  "tempfile",
  "ureq",
  "windows 0.61.3",
+ "windows-core 0.61.2",
  "windows-future 0.2.1",
 ]
 

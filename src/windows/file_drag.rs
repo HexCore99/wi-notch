@@ -1,0 +1,508 @@
+use std::{
+    cell::{Cell, RefCell},
+    ffi::OsString,
+    os::windows::ffi::{OsStrExt, OsStringExt},
+    path::{Path, PathBuf},
+    rc::Rc,
+};
+
+use ::windows::{
+    Win32::{
+        Foundation::{
+            DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, E_FAIL, GlobalFree,
+            POINTL, S_OK,
+        },
+        Globalization::{CSTR_EQUAL, CompareStringOrdinal},
+        System::{
+            Com::{
+                DVASPECT_CONTENT, FORMATETC, IDataObject, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
+            },
+            DataExchange::RegisterClipboardFormatW,
+            Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
+            Ole::{
+                CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_MOVE, DROPEFFECT_NONE,
+                DoDragDrop, IDropSource, IDropSource_Impl, IDropTarget, IDropTarget_Impl,
+                RegisterDragDrop, ReleaseStgMedium, RevokeDragDrop,
+            },
+            SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS},
+        },
+        UI::{
+            Input::KeyboardAndMouse::{GetAsyncKeyState, ReleaseCapture, VK_LBUTTON},
+            Shell::{
+                CFSTR_LOGICALPERFORMEDDROPEFFECT, CFSTR_PERFORMEDDROPEFFECT,
+                CFSTR_PREFERREDDROPEFFECT, DROPFILES, DragQueryFileW, HDROP,
+                IDataObjectAsyncCapability, SHCreateDataObject,
+            },
+        },
+    },
+    core::{BOOL, HRESULT, Interface, PCWSTR, Ref, Result, implement},
+};
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum TransferMode {
+    #[default]
+    Copy,
+    Move,
+}
+
+pub enum DropEvent {
+    Entered,
+    Left,
+    Dropped(Vec<PathBuf>),
+}
+
+#[derive(Clone, Default)]
+pub struct DropState(Rc<DropStateInner>);
+
+#[derive(Default)]
+struct DropStateInner {
+    enabled: Cell<bool>,
+    outgoing: Cell<bool>,
+}
+
+impl DropState {
+    pub fn set_enabled(&self, enabled: bool) {
+        self.0.enabled.set(enabled);
+    }
+
+    fn accepts_files(&self) -> bool {
+        self.0.enabled.get() && !self.0.outgoing.get()
+    }
+}
+
+pub fn register(
+    window: &gpui::Window,
+    state: DropState,
+) -> std::result::Result<async_channel::Receiver<DropEvent>, Box<dyn std::error::Error>> {
+    let hwnd = super::window::window_hwnd(window)?;
+    let (events, receiver) = async_channel::unbounded();
+    let target: IDropTarget = Target {
+        state,
+        events,
+        paths: RefCell::default(),
+    }
+    .into();
+    // GPUI registers a target when creating the HWND and revokes the replacement on teardown.
+    // Its target advertises COPY even when the page rejects the drop.
+    unsafe {
+        RevokeDragDrop(hwnd)?;
+        RegisterDragDrop(hwnd, &target)?;
+    }
+    Ok(receiver)
+}
+
+#[implement(IDropTarget)]
+struct Target {
+    state: DropState,
+    events: async_channel::Sender<DropEvent>,
+    paths: RefCell<Vec<PathBuf>>,
+}
+
+impl Target_Impl {
+    fn offer_copy(&self, effect: *mut DROPEFFECT) -> bool {
+        // OLE supplies the allowed effects on entry and expects the selected effect back.
+        let Some(effect) = (unsafe { effect.as_mut() }) else {
+            return false;
+        };
+        let accept = self.state.accepts_files()
+            && !self.paths.borrow().is_empty()
+            && effect.0 & DROPEFFECT_COPY.0 != 0;
+        *effect = if accept {
+            DROPEFFECT_COPY
+        } else {
+            DROPEFFECT_NONE
+        };
+        accept
+    }
+
+    fn end_drag(&self) {
+        if !self.paths.take().is_empty() {
+            let _ = self.events.try_send(DropEvent::Left);
+        }
+    }
+}
+
+#[allow(non_snake_case)]
+impl IDropTarget_Impl for Target_Impl {
+    fn DragEnter(
+        &self,
+        data: Ref<IDataObject>,
+        _: MODIFIERKEYS_FLAGS,
+        _: &POINTL,
+        effect: *mut DROPEFFECT,
+    ) -> Result<()> {
+        self.end_drag();
+        if self.state.accepts_files() {
+            self.paths
+                .replace(data.as_ref().map(read_paths).unwrap_or_default());
+        }
+        if self.offer_copy(effect) {
+            let _ = self.events.try_send(DropEvent::Entered);
+        } else {
+            self.paths.take();
+        }
+        Ok(())
+    }
+
+    fn DragOver(&self, _: MODIFIERKEYS_FLAGS, _: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
+        self.offer_copy(effect);
+        Ok(())
+    }
+
+    fn DragLeave(&self) -> Result<()> {
+        self.end_drag();
+        Ok(())
+    }
+
+    fn Drop(
+        &self,
+        _: Ref<IDataObject>,
+        _: MODIFIERKEYS_FLAGS,
+        _: &POINTL,
+        effect: *mut DROPEFFECT,
+    ) -> Result<()> {
+        if self.offer_copy(effect) {
+            let paths = self.paths.take();
+            let _ = self.events.try_send(DropEvent::Dropped(paths));
+        } else {
+            self.end_drag();
+        }
+        Ok(())
+    }
+}
+
+fn format(id: u16) -> FORMATETC {
+    FORMATETC {
+        cfFormat: id,
+        dwAspect: DVASPECT_CONTENT.0,
+        lindex: -1,
+        tymed: TYMED_HGLOBAL.0 as u32,
+        ..Default::default()
+    }
+}
+
+fn read_paths(data: &IDataObject) -> Vec<PathBuf> {
+    let Ok(mut medium) = (unsafe { data.GetData(&format(CF_HDROP.0)) }) else {
+        return Vec::new();
+    };
+    let mut paths = Vec::new();
+    unsafe {
+        if medium.tymed == TYMED_HGLOBAL.0 as u32 && !medium.u.hGlobal.is_invalid() {
+            let drop = HDROP(medium.u.hGlobal.0);
+            for index in 0..DragQueryFileW(drop, u32::MAX, None) {
+                let len = DragQueryFileW(drop, index, None);
+                if len > 0 {
+                    let mut name = vec![0; len as usize + 1];
+                    if DragQueryFileW(drop, index, Some(&mut name)) == len {
+                        let path = PathBuf::from(OsString::from_wide(&name[..len as usize]));
+                        if path.is_absolute() {
+                            paths.push(path);
+                        }
+                    }
+                }
+            }
+        }
+        ReleaseStgMedium(&mut medium);
+    }
+    paths
+}
+
+pub fn same_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    let utf16 = |path: &Path| {
+        path.as_os_str()
+            .encode_wide()
+            .map(|c| {
+                if c == u16::from(b'/') {
+                    u16::from(b'\\')
+                } else {
+                    c
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+    unsafe { CompareStringOrdinal(&utf16(a), &utf16(b), true) == CSTR_EQUAL }
+}
+
+pub fn left_button_pressed() -> bool {
+    unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON.0)) < 0 }
+}
+
+#[implement(IDropSource)]
+struct Source;
+
+#[allow(non_snake_case)]
+impl IDropSource_Impl for Source_Impl {
+    fn QueryContinueDrag(&self, escape: BOOL, keys: MODIFIERKEYS_FLAGS) -> HRESULT {
+        if escape.as_bool() {
+            DRAGDROP_S_CANCEL
+        } else if keys.0 & MK_LBUTTON.0 == 0 {
+            DRAGDROP_S_DROP
+        } else {
+            S_OK
+        }
+    }
+
+    fn GiveFeedback(&self, _: DROPEFFECT) -> HRESULT {
+        DRAGDROP_S_USEDEFAULTCURSORS
+    }
+}
+
+fn set_data(data: &IDataObject, id: u16, bytes: &[u8]) -> Result<()> {
+    unsafe {
+        let memory = GlobalAlloc(GMEM_MOVEABLE, bytes.len())?;
+        let dest = GlobalLock(memory).cast::<u8>();
+        if dest.is_null() {
+            let _ = GlobalFree(Some(memory));
+            return Err(E_FAIL.into());
+        }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), dest, bytes.len());
+        let _ = GlobalUnlock(memory);
+        let medium = STGMEDIUM {
+            tymed: TYMED_HGLOBAL.0 as u32,
+            u: STGMEDIUM_0 { hGlobal: memory },
+            ..Default::default()
+        };
+        let result = data.SetData(&format(id), &medium, true);
+        if result.is_err() {
+            let _ = GlobalFree(Some(memory));
+        }
+        result
+    }
+}
+
+fn data_object(paths: &[PathBuf], mode: TransferMode) -> Result<IDataObject> {
+    let data: IDataObject = unsafe { SHCreateDataObject(None, None, None)? };
+    let header_size = std::mem::size_of::<DROPFILES>();
+    let mut bytes = vec![0; header_size];
+    // DROPFILES is a packed Windows ABI struct with a DWORD offset and a trailing BOOL.
+    bytes[..4].copy_from_slice(&(header_size as u32).to_le_bytes());
+    bytes[std::mem::offset_of!(DROPFILES, fWide)] = 1;
+    for path in paths {
+        bytes.extend(
+            path.as_os_str()
+                .encode_wide()
+                .chain([0])
+                .flat_map(u16::to_le_bytes),
+        );
+    }
+    bytes.extend([0, 0]);
+    set_data(&data, CF_HDROP.0, &bytes)?;
+    let preferred = match mode {
+        TransferMode::Copy => DROPEFFECT_COPY,
+        TransferMode::Move => {
+            if let Ok(operation) = data.cast::<IDataObjectAsyncCapability>() {
+                // Keep the move in the Shell's drop operation so its outcome is available on return.
+                unsafe { operation.SetAsyncMode(false)? };
+            }
+            DROPEFFECT_MOVE
+        }
+    };
+    let preferred_format = unsafe { RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT) };
+    if preferred_format == 0 {
+        return Err(::windows::core::Error::from_win32());
+    }
+    set_data(&data, preferred_format as u16, &preferred.0.to_le_bytes())?;
+    Ok(data)
+}
+
+fn reported_effect(data: &IDataObject, name: PCWSTR) -> Option<DROPEFFECT> {
+    let id = unsafe { RegisterClipboardFormatW(name) };
+    let mut medium = unsafe { data.GetData(&format(u16::try_from(id).ok()?)) }.ok()?;
+    let mut effect = None;
+    unsafe {
+        if medium.tymed == TYMED_HGLOBAL.0 as u32 {
+            let memory = medium.u.hGlobal;
+            if !memory.is_invalid() && GlobalSize(memory) >= size_of::<u32>() {
+                let ptr = GlobalLock(memory).cast::<u32>();
+                if !ptr.is_null() {
+                    effect = Some(DROPEFFECT(ptr.read_unaligned()));
+                    let _ = GlobalUnlock(memory);
+                }
+            }
+        }
+        ReleaseStgMedium(&mut medium);
+    }
+    effect
+}
+
+fn shell_reported_move(data: &IDataObject, effect: DROPEFFECT) -> bool {
+    if let Some(logical) = reported_effect(data, CFSTR_LOGICALPERFORMEDDROPEFFECT) {
+        return logical == DROPEFFECT_MOVE;
+    }
+    // Explorer can write a performed effect of NONE after handling the move itself.
+    effect == DROPEFFECT_MOVE
+        || reported_effect(data, CFSTR_PERFORMEDDROPEFFECT)
+            .is_some_and(|performed| performed == DROPEFFECT_NONE || performed == DROPEFFECT_MOVE)
+}
+
+pub fn drag(paths: &[PathBuf], mode: TransferMode, state: &DropState) -> Result<bool> {
+    let data = data_object(paths, mode)?;
+    if !left_button_pressed() {
+        return Ok(false);
+    }
+    let source: IDropSource = Source.into();
+    let allowed = match mode {
+        TransferMode::Copy => DROPEFFECT_COPY,
+        TransferMode::Move => DROPEFFECT_MOVE,
+    };
+    let mut effect = DROPEFFECT_NONE;
+    state.0.outgoing.set(true);
+    // GPUI captures the pointer on mouse-down. Hand that capture off to OLE.
+    let _ = unsafe { ReleaseCapture() };
+    let result = unsafe { DoDragDrop(&data, &source, allowed, &mut effect) };
+    state.0.outgoing.set(false);
+    result.ok()?;
+    Ok(result == DRAGDROP_S_DROP
+        && match mode {
+            TransferMode::Copy => effect == DROPEFFECT_COPY,
+            TransferMode::Move => shell_reported_move(&data, effect),
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ::windows::{
+        Win32::{
+            System::Ole::{OleInitialize, OleUninitialize},
+            UI::Shell::{BHID_SFUIObject, IShellItem, SHCreateItemFromParsingName},
+        },
+        core::HSTRING,
+    };
+    use std::{fs, thread, time::Duration};
+
+    struct Ole;
+
+    impl Ole {
+        fn init() -> Self {
+            unsafe { OleInitialize(None).unwrap() };
+            Self
+        }
+    }
+
+    impl Drop for Ole {
+        fn drop(&mut self) {
+            unsafe { OleUninitialize() }
+        }
+    }
+
+    #[test]
+    fn staging_accepts_windows_paths_without_moving_sources() {
+        let _ole = Ole::init();
+        let paths = vec![PathBuf::from(r"C:\試験\📂"), PathBuf::from(r"C:\file.txt")];
+        let data = data_object(&paths, TransferMode::Copy).unwrap();
+        let (events, receiver) = async_channel::unbounded();
+        let state = DropState::default();
+        state.set_enabled(true);
+        let target: IDropTarget = Target {
+            state: state.clone(),
+            events,
+            paths: RefCell::default(),
+        }
+        .into();
+        let at = POINTL::default();
+        let mut effect = DROPEFFECT_MOVE;
+        unsafe {
+            target
+                .DragEnter(&data, MK_LBUTTON, at, &mut effect)
+                .unwrap()
+        };
+        assert_eq!(effect, DROPEFFECT_NONE);
+        assert!(receiver.is_empty());
+
+        effect = DROPEFFECT_COPY | DROPEFFECT_MOVE;
+        unsafe {
+            target
+                .DragEnter(&data, MK_LBUTTON, at, &mut effect)
+                .unwrap()
+        };
+        assert_eq!(effect, DROPEFFECT_COPY);
+        assert!(matches!(receiver.try_recv(), Ok(DropEvent::Entered)));
+        unsafe { target.DragLeave().unwrap() };
+        assert!(matches!(receiver.try_recv(), Ok(DropEvent::Left)));
+
+        effect = DROPEFFECT_COPY | DROPEFFECT_MOVE;
+        unsafe {
+            target
+                .DragEnter(&data, MK_LBUTTON, at, &mut effect)
+                .unwrap();
+            effect = DROPEFFECT_COPY | DROPEFFECT_MOVE;
+            target.Drop(&data, MK_LBUTTON, at, &mut effect).unwrap();
+        }
+        assert_eq!(effect, DROPEFFECT_COPY);
+        assert!(matches!(receiver.try_recv(), Ok(DropEvent::Entered)));
+        assert!(
+            matches!(receiver.try_recv(), Ok(DropEvent::Dropped(received)) if received == paths)
+        );
+
+        state.0.outgoing.set(true);
+        effect = DROPEFFECT_COPY;
+        unsafe {
+            target
+                .DragEnter(&data, MK_LBUTTON, at, &mut effect)
+                .unwrap()
+        };
+        assert_eq!(effect, DROPEFFECT_NONE);
+        assert!(receiver.is_empty());
+    }
+
+    #[test]
+    #[ignore = "uses the live Windows Shell; set WI_NOTCH_TEST_DROP_ROOT to test another drive"]
+    fn explorer_copies_and_moves_files_and_folders() {
+        let _ole = Ole::init();
+        let source = tempfile::tempdir().unwrap();
+        let destination = match std::env::var_os("WI_NOTCH_TEST_DROP_ROOT") {
+            Some(root) => tempfile::tempdir_in(root).unwrap(),
+            None => tempfile::tempdir().unwrap(),
+        };
+        unsafe {
+            let folder: IShellItem =
+                SHCreateItemFromParsingName(&HSTRING::from(destination.path()), None).unwrap();
+            let target: IDropTarget = folder.BindToHandler(None, &BHID_SFUIObject).unwrap();
+            for (mode, effect, name) in [
+                (TransferMode::Copy, DROPEFFECT_COPY, "copy"),
+                (TransferMode::Move, DROPEFFECT_MOVE, "move"),
+            ] {
+                let file = source.path().join(format!("{name}-試験.txt"));
+                let folder = source.path().join(name);
+                fs::write(&file, "file").unwrap();
+                fs::create_dir(&folder).unwrap();
+                fs::write(folder.join("nested.txt"), "nested").unwrap();
+                let data = data_object(&[file.clone(), folder.clone()], mode).unwrap();
+                let mut selected = effect;
+                target
+                    .DragEnter(&data, MK_LBUTTON, POINTL::default(), &mut selected)
+                    .unwrap();
+                assert_eq!(selected, effect);
+                selected = effect;
+                target
+                    .Drop(&data, MK_LBUTTON, POINTL::default(), &mut selected)
+                    .unwrap();
+                assert_eq!(
+                    shell_reported_move(&data, selected),
+                    mode == TransferMode::Move
+                );
+                let received_file = destination.path().join(file.file_name().unwrap());
+                let received_nested = destination.path().join(name).join("nested.txt");
+                let stays = mode == TransferMode::Copy;
+                for _ in 0..50 {
+                    if received_file.exists()
+                        && received_nested.exists()
+                        && file.exists() == stays
+                        && folder.exists() == stays
+                    {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+                assert_eq!(fs::read_to_string(received_file).unwrap(), "file");
+                assert_eq!(fs::read_to_string(received_nested).unwrap(), "nested");
+                assert_eq!(file.exists(), stays);
+                assert_eq!(folder.exists(), stays);
+            }
+        }
+    }
+}

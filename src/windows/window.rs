@@ -59,7 +59,7 @@ unsafe extern "system" fn notch_window_proc(
     unsafe { DefSubclassProc(hwnd, message, wparam, laparam) }
 }
 
-fn window_hwnd(window: &gpui::Window) -> Result<HWND, Box<dyn std::error::Error>> {
+pub(super) fn window_hwnd(window: &gpui::Window) -> Result<HWND, Box<dyn std::error::Error>> {
     let handle = HasWindowHandle::window_handle(window)?;
     let RawWindowHandle::Win32(handle) = handle.as_raw() else {
         return Err("Expected a Windows window".into());

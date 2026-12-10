@@ -1,5 +1,6 @@
 mod playback_wave;
 mod pomodoro;
+mod shelf;
 
 use std::{
     collections::HashSet,
@@ -24,6 +25,7 @@ use crate::ui::clock::Clock;
 use crate::windows::app_icons::{read_registered_icon, read_shell_icon};
 use crate::windows::audio::{VolumeKeyWatch, play_alert_sound, read_default_output};
 use crate::windows::display::{Monitor, monitors, selected_monitor};
+use crate::windows::file_drag::{self, DropState};
 use crate::windows::media::SessionManager;
 use crate::windows::notifications::{
     Access, Listener, Snapshot, Toast, ToastKey, open_notification, read_artwork, read_icon,
@@ -33,11 +35,12 @@ use gpui::{prelude::*, *};
 use playback_wave::{PEAK_INTERVAL, ReactiveWave, WaveFrame};
 use pomodoro::{PROMPT_HEIGHT, Pomodoro};
 use semver::Version;
+use shelf::{SHELF_WIDTH, Shelf};
 
 const PLAYBACK_POLL_INTERVAL: Duration = Duration::from_millis(150);
 const PAGE_ARROW_WIDTH: f32 = 24.0;
 const PAGE_ARROW_HEIGHT: f32 = 26.0;
-const SURFACE_WIDTH: f32 = EXPANDED_SIZE.0 + 20.0;
+const SURFACE_PADDING: f32 = 20.0;
 const UPDATE_BANNER_DURATION: Duration = Duration::from_secs(8);
 pub(super) const PAGE_BODY_WIDTH: f32 = EXPANDED_SIZE.0 - PAGE_ARROW_WIDTH * 2.0;
 
@@ -109,6 +112,7 @@ pub struct Notch {
     prayer_reminders: PrayerReminders,
     prayer_banner: Option<(PrayerReminder, Instant)>,
     pomodoro: Pomodoro,
+    shelf: Shelf,
     volume_feedback: VolumeFeedback,
     volume_keys: Option<VolumeKeyWatch>,
     notifications: Notifications,
@@ -120,11 +124,12 @@ pub struct Notch {
 }
 
 impl Notch {
-    pub fn surface_size(compact_height: f32, screen_height: Pixels) -> Size<Pixels> {
+    pub fn surface_size(compact_height: f32, screen: Size<Pixels>) -> Size<Pixels> {
         size(
-            px(SURFACE_WIDTH),
+            px(SHELF_WIDTH + SURFACE_PADDING).min(screen.width),
             px(compact_height + TOOLBAR_HEIGHT + MAX_LIST_HEIGHT + PROMPT_HEIGHT)
-                .min(screen_height),
+                .max(px(compact_height + shelf::MAX_BODY_HEIGHT + PROMPT_HEIGHT))
+                .min(screen.height),
         )
     }
 
@@ -159,6 +164,13 @@ impl Notch {
                 if matches!(this.mode, Mode::Expanded(_)) {
                     this.set_mode(Mode::Expanded(page), cx);
                 }
+            }
+            let shelf_visible = appearance.read(cx).page_visible(Page::FileShelf);
+            if let Some(state) = &this.shelf.native {
+                state.set_enabled(shelf_visible);
+            }
+            if !shelf_visible {
+                this.finish_shelf_intake(false, cx);
             }
             this.sync_prayer_settings(cx);
             this.sync_pomodoro_reminder(cx);
@@ -285,6 +297,7 @@ impl Notch {
         let settings = appearance.read(cx);
         let always_minimal = settings.always_minimal;
         let page = settings.visible_pages().next();
+        let shelf_visible = settings.page_visible(Page::FileShelf);
         let prayer_reminders = PrayerReminders::new(
             settings.prayer_city_id,
             settings.prayer_reminders,
@@ -310,6 +323,26 @@ impl Notch {
             }
         })
         .detach();
+        let drop_state = DropState::default();
+        drop_state.set_enabled(shelf_visible);
+        let mut shelf = Shelf::default();
+        match file_drag::register(window, drop_state.clone()) {
+            Ok(events) => {
+                shelf.native = Some(drop_state);
+                cx.spawn_in(window, async move |this, cx| {
+                    while let Ok(event) = events.recv().await {
+                        if this
+                            .update_in(cx, |notch, window, cx| notch.shelf_drop(event, window, cx))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+            }
+            Err(error) => eprintln!("Failed to register the File Shelf drop target: {error}"),
+        }
         let mut notch = Self {
             width,
             height,
@@ -343,6 +376,7 @@ impl Notch {
             prayer_reminders,
             prayer_banner: None,
             pomodoro: Pomodoro::default(),
+            shelf,
             volume_feedback: VolumeFeedback::default(),
             volume_keys: VolumeKeyWatch::start()
                 .inspect_err(|error| eprintln!("Failed to watch volume keys: {error}"))
@@ -371,7 +405,9 @@ impl Notch {
     }
 
     fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
-        let mode = if self.always_minimal && !(self.hovered && mode == Mode::Notifications) {
+        let mode = if self.shelf.incoming.is_some() {
+            Mode::Expanded(Some(Page::FileShelf))
+        } else if self.always_minimal && !(self.hovered && mode == Mode::Notifications) {
             self.hover_mode()
         } else {
             mode
@@ -900,24 +936,28 @@ impl Notch {
 
     fn sync_placement(&self, window: &Window, cx: &App) {
         let settings = self.appearance.read(cx);
-        if let Some(monitor) = selected_monitor(&self.displays, settings.monitor.as_deref())
-            && let Err(error) = crate::windows::window::place_notch(
-                window,
-                cx,
-                Self::surface_size(self.compact_size.1, monitor.bounds.size.height),
-                self.visible_bounds(),
-                settings.top_gap,
-                monitor,
-            )
-        {
+        let Some(monitor) = selected_monitor(&self.displays, settings.monitor.as_deref()) else {
+            return;
+        };
+        let surface = Self::surface_size(self.compact_size.1, monitor.bounds.size);
+        if let Err(error) = crate::windows::window::place_notch(
+            window,
+            cx,
+            surface,
+            self.visible_bounds(surface.width),
+            settings.top_gap,
+            monitor,
+        ) {
             eprintln!("Failed to position the notch: {error}");
         }
     }
 
-    fn visible_bounds(&self) -> Bounds<Pixels> {
+    fn visible_bounds(&self, surface_width: Pixels) -> Bounds<Pixels> {
         let width = self.width + self.volume_stretch.abs();
-        let left = (SURFACE_WIDTH - width + self.volume_stretch) / 2.0;
-        Bounds::new(point(px(left), px(0.0)), size(px(width), px(self.height)))
+        let width = px(width).min(surface_width);
+        let left = ((surface_width - width + px(self.volume_stretch)) / 2.0)
+            .clamp(px(0.0), surface_width - width);
+        Bounds::new(point(left, px(0.0)), size(width, px(self.height)))
     }
 
     fn open_settings(&mut self, cx: &mut Context<Self>) {
@@ -980,7 +1020,12 @@ mod tests {
     #[test]
     fn page_arrows_follow_the_configured_order_and_wrap() {
         let mut settings = AppearanceSettings::default();
-        settings.page_order = [Page::PrayerTimes, Page::Music, Page::Pomodoro];
+        settings.page_order = [
+            Page::PrayerTimes,
+            Page::Music,
+            Page::Pomodoro,
+            Page::FileShelf,
+        ];
         assert_eq!(
             Page::Music.neighbor(PageDirection::Left, &settings),
             Some(Page::PrayerTimes)
@@ -991,10 +1036,10 @@ mod tests {
         );
         assert_eq!(
             Page::PrayerTimes.neighbor(PageDirection::Left, &settings),
-            Some(Page::Pomodoro)
+            Some(Page::FileShelf)
         );
         assert_eq!(
-            Page::Pomodoro.neighbor(PageDirection::Right, &settings),
+            Page::FileShelf.neighbor(PageDirection::Right, &settings),
             Some(Page::PrayerTimes)
         );
     }
@@ -1002,6 +1047,7 @@ mod tests {
     #[test]
     fn page_arrows_skip_hidden_pages_in_both_directions() {
         let mut settings = AppearanceSettings::default();
+        settings.toggle_page_visibility(Page::FileShelf);
         settings.toggle_page_visibility(Page::PrayerTimes);
         assert_eq!(
             Page::Music.neighbor(PageDirection::Right, &settings),
@@ -1059,6 +1105,12 @@ impl Notch {
 
     fn render_notch(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = Instant::now();
+        let settings = self.appearance.read(cx);
+        let screen = selected_monitor(&self.displays, settings.monitor.as_deref())
+            .map(|monitor| monitor.bounds.size)
+            .unwrap_or_else(|| window.viewport_size());
+        let surface = Self::surface_size(self.compact_size.1, screen);
+        let shelf_width = f32::from(screen.width).min(SHELF_WIDTH);
         let update_banner = self.update_banner(now, cx);
         let pomodoro_prompt = self.pomodoro.awaiting_choice();
         let prompt_height = if pomodoro_prompt { PROMPT_HEIGHT } else { 0.0 };
@@ -1069,14 +1121,22 @@ impl Notch {
             Mode::Collapsed => Some(COLLAPSED_SIZE),
             _ => None,
         };
+        let window_hovered = if self.mode == Mode::Expanded(Some(Page::FileShelf)) {
+            crate::windows::window::cursor_in_client_bounds(
+                window,
+                self.visible_bounds(surface.width),
+            )
+        } else {
+            window.is_window_hovered()
+        };
         let hovered = update_banner.is_none()
-            && window.is_window_hovered()
+            && window_hovered
             && resting_size.is_none_or(|(width, height)| {
                 // During a resize, only the centered resting area should open the player.
                 let width = width.min(self.width);
                 let height = height.min(self.height);
-                let inset = (SURFACE_WIDTH - width) / 2.0;
-                let bounds = Bounds::new(point(px(inset), px(0.0)), size(px(width), px(height)));
+                let inset = (surface.width - px(width)) / 2.0;
+                let bounds = Bounds::new(point(inset, px(0.0)), size(px(width), px(height)));
                 crate::windows::window::cursor_in_client_bounds(window, bounds)
             });
         if self.hovered != hovered {
@@ -1085,7 +1145,12 @@ impl Notch {
                 Mode::Compact | Mode::Collapsed if hovered => {
                     self.set_mode(self.hover_mode(), cx);
                 }
-                Mode::Expanded(_) | Mode::Notifications if !hovered => {
+                Mode::Expanded(_) | Mode::Notifications
+                    if !hovered
+                        && self.shelf.incoming.is_none()
+                        && self.shelf.gesture.is_none()
+                        && !self.shelf.dragging =>
+                {
                     self.set_mode(self.hover_mode(), cx);
                 }
                 _ => {}
@@ -1121,9 +1186,11 @@ impl Notch {
             0.0
         };
         let calendar_open = self.calendar.is_some();
-        let screen_height = window.display(cx).map_or(f32::INFINITY, |display| {
-            f32::from(display.bounds().size.height)
-        });
+        let screen_height = f32::from(screen.height);
+        let shelf_height = self
+            .shelf
+            .body_height(shelf_width)
+            .min((screen_height - panel_top).max(0.0));
         let volume = self.volume_feedback.frame(now);
         let standalone_reminder = self.prayer_banner.filter(|_| {
             !pomodoro_prompt
@@ -1152,6 +1219,9 @@ impl Notch {
                 Mode::Compact => self.compact_size,
                 Mode::Collapsed if pomodoro_prompt => self.compact_size,
                 Mode::Collapsed => COLLAPSED_SIZE,
+                Mode::Expanded(Some(Page::FileShelf)) => {
+                    (shelf_width, self.compact_size.1 + shelf_height)
+                }
                 Mode::Expanded(Some(_)) => EXPANDED_SIZE,
                 Mode::Expanded(None) => (EXPANDED_SIZE.0, self.compact_size.1),
                 Mode::Notifications => (
@@ -1162,7 +1232,7 @@ impl Notch {
             }
         };
         let target = (
-            if pomodoro_prompt {
+            if pomodoro_prompt && self.mode != Mode::Expanded(Some(Page::FileShelf)) {
                 EXPANDED_SIZE.0
             } else {
                 target.0
@@ -1223,7 +1293,7 @@ impl Notch {
             self.volume_stretch = volume_stretch;
             self.sync_placement(window, cx);
         }
-        let bounds = self.visible_bounds();
+        let bounds = self.visible_bounds(surface.width);
         let width = f32::from(bounds.size.width);
         // Keep the last preview layout while the shell shrinks around it.
         let closing_preview = matches!(self.mode, Mode::Compact | Mode::Collapsed)
@@ -1253,6 +1323,8 @@ impl Notch {
         let panel_expansion = if pomodoro_prompt && shown_mode != Mode::Expanded(None) {
             let panel_height = if shown_mode == Mode::Notifications {
                 toolbar_height + list_height
+            } else if visible_page == Some(Page::FileShelf) {
+                shelf_height
             } else {
                 EXPANDED_SIZE.1 - self.compact_size.1
             };
@@ -1311,6 +1383,10 @@ impl Notch {
             .flex_col()
             .items_center()
             .overflow_hidden()
+            .when(
+                self.mode == Mode::Expanded(Some(Page::FileShelf)) || self.shelf.gesture.is_some(),
+                |notch| notch.child(Self::shelf_pointer_tracking(cx)),
+            )
             .bg(rgb(background))
             .when(rounded, |notch| notch.rounded_xl())
             .text_color(rgb(0xffffff))
@@ -1525,6 +1601,17 @@ impl Notch {
                         self.pomodoro_panel(now, cx)
                             .relative()
                             .flex_none()
+                            .left(page_offset)
+                            .opacity(content_opacity),
+                    )
+                },
+            )
+            .when(
+                visible_page == Some(Page::FileShelf) && page_body_visible,
+                |notch| {
+                    notch.child(
+                        self.shelf_panel(shelf_width, shelf_height, cx)
+                            .relative()
                             .left(page_offset)
                             .opacity(content_opacity),
                     )

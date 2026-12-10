@@ -130,27 +130,40 @@ pub enum NotchPage {
     Music,
     PrayerTimes,
     Pomodoro,
+    FileShelf,
 }
 
 impl NotchPage {
-    pub const DEFAULT_ORDER: [Self; 3] = [Self::Music, Self::PrayerTimes, Self::Pomodoro];
+    pub const DEFAULT_ORDER: [Self; 4] = [
+        Self::Music,
+        Self::PrayerTimes,
+        Self::Pomodoro,
+        Self::FileShelf,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Music => "Music",
             Self::PrayerTimes => "Prayer Times",
             Self::Pomodoro => "Pomodoro",
+            Self::FileShelf => "File Shelf",
         }
     }
 }
 
-fn deserialize_page_order<'de, D>(deserializer: D) -> Result<[NotchPage; 3], D::Error>
+fn deserialize_page_order<'de, D>(deserializer: D) -> Result<[NotchPage; 4], D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     let value = Value::deserialize(deserializer)?;
-    let order = serde_json::from_value::<[NotchPage; 3]>(value)
+    let order = serde_json::from_value::<Vec<NotchPage>>(value)
         .ok()
+        .and_then(|mut order| {
+            if order.len() == 3 && !order.contains(&NotchPage::FileShelf) {
+                order.push(NotchPage::FileShelf);
+            }
+            <[NotchPage; 4]>::try_from(order).ok()
+        })
         .filter(|order| {
             NotchPage::DEFAULT_ORDER
                 .iter()
@@ -182,7 +195,7 @@ pub struct AppearanceSettings {
     pub always_minimal: bool,
     pub sync_visualizer: bool,
     #[serde(deserialize_with = "deserialize_page_order")]
-    pub page_order: [NotchPage; 3],
+    pub page_order: [NotchPage; 4],
     #[serde(deserialize_with = "deserialize_hidden_pages")]
     hidden_pages: Vec<NotchPage>,
     pub idle_collapse_delay_secs: u32,
@@ -370,6 +383,28 @@ mod tests {
     }
 
     #[test]
+    fn legacy_page_order_appends_the_shelf_and_preserves_hidden_pages() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        fs::write(
+            directory.path().join("settings.json"),
+            r#"{"page_order":["pomodoro","music","prayer_times"],"hidden_pages":["music"]}"#,
+        )?;
+        let settings = AppearanceSettings::load_from(directory.path());
+        assert_eq!(
+            settings.page_order,
+            [
+                NotchPage::Pomodoro,
+                NotchPage::Music,
+                NotchPage::PrayerTimes,
+                NotchPage::FileShelf
+            ]
+        );
+        assert!(!settings.page_visible(NotchPage::Music));
+        assert!(settings.page_visible(NotchPage::FileShelf));
+        Ok(())
+    }
+
+    #[test]
     fn invalid_page_order_preserves_other_preferences() -> io::Result<()> {
         let directory = tempfile::tempdir()?;
         let file = directory.path().join("settings.json");
@@ -451,6 +486,7 @@ mod tests {
                 NotchPage::Pomodoro,
                 NotchPage::Music,
                 NotchPage::PrayerTimes,
+                NotchPage::FileShelf,
             ],
             hidden_pages: vec![NotchPage::Music],
             idle_collapse_delay_secs: 45,

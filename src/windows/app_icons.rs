@@ -49,9 +49,16 @@ pub fn read_shell_icon(app_id: &str) -> Option<RgbaImage> {
         return None;
     }
     let app_id = browser_start_app_id(app_id).unwrap_or(app_id);
-    let path = HSTRING::from(format!("shell:AppsFolder\\{app_id}"));
+    read_shell_path_icon(&HSTRING::from(format!("shell:AppsFolder\\{app_id}")))
+}
+
+pub fn read_file_icon(path: &Path) -> Option<RgbaImage> {
+    read_shell_path_icon(&HSTRING::from(path))
+}
+
+fn read_shell_path_icon(path: &HSTRING) -> Option<RgbaImage> {
     unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok().ok()? };
-    let icon = shell_bitmap(&path).and_then(|bitmap| {
+    let icon = shell_bitmap(path).and_then(|bitmap| {
         let pixels = bitmap_pixels(bitmap);
         unsafe {
             let _ = DeleteObject(bitmap.into());
@@ -123,3 +130,23 @@ fn bitmap_pixels(bitmap: HBITMAP) -> Option<RgbaImage> {
     }
     RgbaImage::from_raw(width as u32, height as u32, pixels)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::read_file_icon;
+
+    #[test]
+    fn windows_provides_distinct_icons_for_a_file_and_folder() -> std::io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let file = directory.path().join("shelf-icon.rar");
+        std::fs::write(&file, "icon fixture")?;
+
+        let file_icon = read_file_icon(&file).expect("archive icon");
+        let folder_icon = read_file_icon(directory.path()).expect("folder icon");
+        assert!(file_icon.pixels().any(|pixel| pixel[3] > 0));
+        assert!(folder_icon.pixels().any(|pixel| pixel[3] > 0));
+        assert_ne!(file_icon, folder_icon);
+        Ok(())
+    }
+}
+use std::path::Path;
