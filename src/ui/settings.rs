@@ -141,10 +141,7 @@ impl SettingsView {
                 rgb(0x6b49a6),
             ),
             Page::Pomodoro => (tomato(14.0).into_any_element(), rgb(0x4e2d4d)),
-            Page::Update => (
-                div().text_size(px(15.0)).child("↓").into_any_element(),
-                rgb(0x345d83),
-            ),
+            Page::Update => (sidebar_icon("chevrons-up.svg"), rgb(0x345d83)),
         };
         div()
             .id(page.title())
