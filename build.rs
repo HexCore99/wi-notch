@@ -1,6 +1,13 @@
 use std::{env, fs, path::PathBuf};
 
 fn main() {
+    const PORTABLE_RELEASE: &str = "WI_NOTCH_PORTABLE_RELEASE";
+    println!("cargo:rerun-if-env-changed={PORTABLE_RELEASE}");
+    println!("cargo:rustc-check-cfg=cfg(wi_notch_portable_release)");
+    if env::var(PORTABLE_RELEASE).as_deref() == Ok("1") {
+        println!("cargo:rustc-cfg=wi_notch_portable_release");
+    }
+
     const NOTIFICATION_WAV: &str = "WI_NOTCH_NOTIFICATION_WAV";
     println!("cargo:rerun-if-env-changed={NOTIFICATION_WAV}");
 

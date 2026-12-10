@@ -18,6 +18,12 @@ If Windows reports a missing `VCRUNTIME140.dll`, install the Microsoft Visual C+
 
 To close wi-notch, end the `wi-notch.exe` process in Task Manager. Settings are saved in `%LOCALAPPDATA%\wi-notch\settings.json`.
 
+### Update wi-notch
+
+In an official portable build with the updater, the notch shows a banner when a new stable release is available. Click it to open **Settings → Update**, or use **Check for updates** there at any time. **Download and update** verifies the download, replaces the executable in its current location, and restarts wi-notch. You can keep using the app while the file downloads.
+
+If your build has no **Update** section, download the latest portable executable, close wi-notch, and replace your existing copy. Your settings carry over. [Latest release](https://github.com/HexCore99/wi-notch/releases/latest)
+
 ### Enable Windows notifications
 
 Open the bell, select **Enable Windows notifications** if prompted, and allow access in the Windows dialog. Availability depends on your Windows build and privacy settings. You can manage access in **Windows Settings → Privacy & security → Notifications**.

@@ -31,3 +31,9 @@ The public installer is one executable with a signed MSIX inside it. It register
    ```
 
 4. Sign and timestamp `target\installer\wi-notch-setup-x64.exe`. Verify its signature and test installation, launch, and the notification permission prompt on Windows 11 x64 with Developer Mode off before publishing.
+
+## Publish a portable release
+
+Update the version in `Cargo.toml` and refresh `Cargo.lock`. Push a new stable tag that matches the version, for example `v0.3.0`, from the release commit on `main`. The release workflow tests the tag and uploads `wi-notch-v0.3.0-windows-x64.exe` to GitHub Releases. Pushes to `main` run tests.
+
+The portable updater uses the official GitHub release asset and its SHA-256 digest. Users on older builds first download a release with the **Update** section manually.

@@ -6,6 +6,7 @@ mod notifications;
 mod pomodoro;
 mod prayer;
 mod text_input;
+mod update;
 
 use animation::AnimationPage;
 use appearance::AppearancePage;
@@ -15,7 +16,9 @@ use gpui::{prelude::*, *};
 use notifications::NotificationsPage;
 use pomodoro::PomodoroPage;
 use prayer::PrayerPage;
+use update::UpdatePage;
 
+use super::updates::Updates;
 use crate::appearance::AppearanceSettings;
 use crate::icons::tomato;
 use crate::windows::window::remove_window_border;
@@ -33,6 +36,7 @@ pub(super) enum Page {
     Notifications,
     PrayerTimes,
     Pomodoro,
+    Update,
 }
 
 impl Page {
@@ -45,6 +49,7 @@ impl Page {
             Self::Notifications => "Notifications",
             Self::PrayerTimes => "Prayer Times",
             Self::Pomodoro => "Pomodoro",
+            Self::Update => "Update",
         }
     }
 }
@@ -58,11 +63,13 @@ pub struct SettingsView {
     notifications_page: Entity<NotificationsPage>,
     prayer_page: Entity<PrayerPage>,
     pomodoro_page: Entity<PomodoroPage>,
+    update_page: Entity<UpdatePage>,
 }
 
 impl SettingsView {
     pub fn open(
         appearance: Entity<AppearanceSettings>,
+        updates: Entity<Updates>,
         page: Page,
         cx: &mut App,
     ) -> Result<WindowHandle<Self>> {
@@ -91,6 +98,7 @@ impl SettingsView {
                     notifications_page: cx.new(|_| NotificationsPage::new(appearance.clone())),
                     prayer_page: cx.new(|cx| PrayerPage::new(appearance.clone(), cx)),
                     pomodoro_page: cx.new(|cx| PomodoroPage::new(appearance, cx)),
+                    update_page: cx.new(|cx| UpdatePage::new(updates, cx)),
                 })
             },
         )
@@ -133,6 +141,10 @@ impl SettingsView {
                 rgb(0x6b49a6),
             ),
             Page::Pomodoro => (tomato(14.0).into_any_element(), rgb(0x4e2d4d)),
+            Page::Update => (
+                div().text_size(px(15.0)).child("↓").into_any_element(),
+                rgb(0x345d83),
+            ),
         };
         div()
             .id(page.title())
@@ -175,6 +187,7 @@ impl Render for SettingsView {
             Page::Notifications => self.notifications_page.clone().into_any_element(),
             Page::PrayerTimes => self.prayer_page.clone().into_any_element(),
             Page::Pomodoro => self.pomodoro_page.clone().into_any_element(),
+            Page::Update => self.update_page.clone().into_any_element(),
         };
         div()
             .size_full()
@@ -211,7 +224,8 @@ impl Render for SettingsView {
                     .child(self.sidebar_item(Page::Display, cx))
                     .child(self.sidebar_item(Page::Notifications, cx))
                     .child(self.sidebar_item(Page::PrayerTimes, cx))
-                    .child(self.sidebar_item(Page::Pomodoro, cx)),
+                    .child(self.sidebar_item(Page::Pomodoro, cx))
+                    .child(self.sidebar_item(Page::Update, cx)),
             )
             .child(
                 div()

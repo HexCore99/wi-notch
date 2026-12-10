@@ -285,7 +285,7 @@ impl AppearanceSettings {
     }
 }
 
-fn settings_directory() -> Option<PathBuf> {
+pub(crate) fn settings_directory() -> Option<PathBuf> {
     env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())

@@ -4,6 +4,7 @@ mod icons;
 mod notch_geometry;
 mod prayer;
 mod ui;
+mod update;
 mod windows;
 
 use appearance::AppearanceSettings;
@@ -56,5 +57,6 @@ fn main() {
         )
         .expect("Failed to open the notch window");
         cx.activate(true);
+        update::confirm_startup();
     });
 }

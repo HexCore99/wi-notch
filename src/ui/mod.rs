@@ -6,4 +6,5 @@ pub mod notch;
 mod notifications;
 mod prayer_times;
 mod settings;
+mod updates;
 mod volume;

@@ -15,6 +15,7 @@ use super::notifications::{
 };
 use super::prayer_times;
 use super::settings::{Page as SettingsPage, SettingsView};
+use super::updates::{Updates, claim_notice};
 use super::volume::{VOLUME_HUD_SIZE, VolumeFeedback, volume_bar};
 use crate::appearance::{AlertSound, AppearanceSettings, Corners, NotchPage as Page};
 use crate::notch_geometry::{COLLAPSED_SIZE, EXPANDED_SIZE};
@@ -31,11 +32,13 @@ use chrono::{DateTime, Local, NaiveDate, Utc};
 use gpui::{prelude::*, *};
 use playback_wave::{PEAK_INTERVAL, ReactiveWave, WaveFrame};
 use pomodoro::{PROMPT_HEIGHT, Pomodoro};
+use semver::Version;
 
 const PLAYBACK_POLL_INTERVAL: Duration = Duration::from_millis(150);
 const PAGE_ARROW_WIDTH: f32 = 24.0;
 const PAGE_ARROW_HEIGHT: f32 = 26.0;
 const SURFACE_WIDTH: f32 = EXPANDED_SIZE.0 + 20.0;
+const UPDATE_BANNER_DURATION: Duration = Duration::from_secs(8);
 pub(super) const PAGE_BODY_WIDTH: f32 = EXPANDED_SIZE.0 - PAGE_ARROW_WIDTH * 2.0;
 
 impl Page {
@@ -110,6 +113,9 @@ pub struct Notch {
     volume_keys: Option<VolumeKeyWatch>,
     notifications: Notifications,
     appearance: Entity<AppearanceSettings>,
+    updates: Entity<Updates>,
+    last_update_notice: Option<Version>,
+    update_banner_until: Option<Instant>,
     settings_window: Option<WindowHandle<SettingsView>>,
 }
 
@@ -291,6 +297,13 @@ impl Notch {
             (Mode::Compact, compact_size)
         };
         let clock = cx.new(Clock::new);
+        let updates = cx.new(Updates::new);
+        cx.observe(&updates, |_, _, cx| cx.notify()).detach();
+        if updates.read(cx).error.is_some() {
+            cx.defer_in(window, |notch, _, cx| {
+                notch.open_settings_page(Some(SettingsPage::Update), cx);
+            });
+        }
         cx.observe(&clock, |this, _, cx| {
             if this.calendar.is_some() {
                 cx.notify();
@@ -336,6 +349,9 @@ impl Notch {
                 .ok(),
             notifications: Notifications::new(access),
             appearance,
+            updates,
+            last_update_notice: None,
+            update_banner_until: None,
             settings_window: None,
         };
         notch.update_idle_start(cx);
@@ -935,6 +951,7 @@ impl Notch {
 
         self.settings_window = match SettingsView::open(
             self.appearance.clone(),
+            self.updates.clone(),
             page.unwrap_or(SettingsPage::General),
             cx,
         ) {
@@ -1014,7 +1031,35 @@ mod tests {
 }
 
 impl Notch {
+    fn update_banner(&mut self, now: Instant, cx: &mut Context<Self>) -> Option<String> {
+        if self.pomodoro.awaiting_choice()
+            || self.prayer_banner.is_some()
+            || self.calendar.is_some()
+            || !matches!(self.mode, Mode::Compact | Mode::Collapsed)
+        {
+            return None;
+        }
+        let version = &self.updates.read(cx).release.as_ref()?.version;
+        if self.last_update_notice.as_ref() != Some(version) {
+            self.last_update_notice = Some(version.clone());
+            self.update_banner_until =
+                claim_notice(version).then_some(now + UPDATE_BANNER_DURATION);
+            if self.update_banner_until.is_some() {
+                cx.spawn(async |this, cx| {
+                    cx.background_executor().timer(UPDATE_BANNER_DURATION).await;
+                    let _ = this.update(cx, |_, cx| cx.notify());
+                })
+                .detach();
+            }
+        }
+        self.update_banner_until
+            .filter(|deadline| *deadline > now)
+            .map(|_| format!("wi-notch {version} is available"))
+    }
+
     fn render_notch(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let now = Instant::now();
+        let update_banner = self.update_banner(now, cx);
         let pomodoro_prompt = self.pomodoro.awaiting_choice();
         let prompt_height = if pomodoro_prompt { PROMPT_HEIGHT } else { 0.0 };
         let panel_top = self.compact_size.1 + prompt_height;
@@ -1024,7 +1069,8 @@ impl Notch {
             Mode::Collapsed => Some(COLLAPSED_SIZE),
             _ => None,
         };
-        let hovered = window.is_window_hovered()
+        let hovered = update_banner.is_none()
+            && window.is_window_hovered()
             && resting_size.is_none_or(|(width, height)| {
                 // During a resize, only the centered resting area should open the player.
                 let width = width.min(self.width);
@@ -1047,7 +1093,6 @@ impl Notch {
             self.update_idle_start(cx);
         }
 
-        let now = Instant::now();
         let page_transition = self.page_switch.and_then(|(started, direction, previous)| {
             page_transition_frame(now.saturating_duration_since(started), direction)
                 .map(|frame| (frame, previous))
@@ -1090,6 +1135,7 @@ impl Notch {
         let volume_hud = volume.filter(|_| {
             !pomodoro_prompt
                 && standalone_reminder.is_none()
+                && update_banner.is_none()
                 && matches!(self.mode, Mode::Compact | Mode::Collapsed)
         });
         let target = if calendar_open {
@@ -1097,7 +1143,7 @@ impl Notch {
                 EXPANDED_SIZE.0,
                 self.compact_size.1 + calendar::PANEL_HEIGHT,
             )
-        } else if standalone_reminder.is_some() {
+        } else if standalone_reminder.is_some() || update_banner.is_some() {
             (EXPANDED_SIZE.0, PREVIEW_HEIGHT)
         } else if volume_hud.is_some() {
             VOLUME_HUD_SIZE
@@ -1274,6 +1320,33 @@ impl Notch {
             return notch
                 .justify_center()
                 .child(prayer_times::reminder_banner(reminder).opacity(player_opacity));
+        }
+
+        if let Some(message) = update_banner {
+            return notch.justify_center().child(
+                div()
+                    .id("available-update")
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(2.0))
+                    .text_size(px(13.0))
+                    .cursor_pointer()
+                    .child(message)
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(0xb7d8ff))
+                            .child("Open Update settings"),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.update_banner_until = None;
+                        this.open_settings_page(Some(SettingsPage::Update), cx);
+                        cx.notify();
+                    })),
+            );
         }
 
         if let Some(volume) = volume_hud {
