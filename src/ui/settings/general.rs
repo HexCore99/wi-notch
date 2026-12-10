@@ -1,4 +1,5 @@
 use gpui::{prelude::*, *};
+use windows::ApplicationModel::StartupTaskState;
 
 use super::{
     MUTED_TEXT, save_error, setting_button, setting_group, setting_row, setting_switch,
@@ -7,18 +8,125 @@ use super::{
 use crate::appearance::{
     AppearanceSettings, MAX_IDLE_COLLAPSE_DELAY_SECS, MIN_IDLE_COLLAPSE_DELAY_SECS,
 };
+use crate::windows::startup;
 
 pub(super) struct GeneralPage {
     settings: Entity<AppearanceSettings>,
     save_failed: bool,
+    packaged: bool,
+    startup_state: Option<StartupTaskState>,
+    startup_pending: bool,
+    startup_error: Option<&'static str>,
 }
 
 impl GeneralPage {
-    pub(super) fn new(settings: Entity<AppearanceSettings>) -> Self {
-        Self {
+    pub(super) fn new(settings: Entity<AppearanceSettings>, cx: &mut Context<Self>) -> Self {
+        let mut page = Self {
             settings,
             save_failed: false,
+            packaged: startup::is_packaged(),
+            startup_state: None,
+            startup_pending: false,
+            startup_error: None,
+        };
+        if page.packaged {
+            page.update_packaged_startup(None, cx);
         }
+        page
+    }
+
+    fn update_packaged_startup(&mut self, enabled: Option<bool>, cx: &mut Context<Self>) {
+        self.startup_pending = true;
+        self.startup_error = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = match enabled {
+                Some(enabled) => startup::set_packaged_enabled(enabled).await,
+                None => startup::packaged_state().await,
+            };
+            let _ = this.update(cx, |page, cx| {
+                page.startup_pending = false;
+                match result {
+                    Ok(state) => page.startup_state = Some(state),
+                    Err(error) => {
+                        eprintln!("Couldn’t configure startup: {error}");
+                        page.startup_error = Some("Couldn’t access the Windows startup setting.");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn set_portable_startup(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.startup_error = self
+            .settings
+            .update(cx, |settings, cx| {
+                let mut next = settings.clone();
+                next.open_on_startup = enabled;
+                startup::set_portable_enabled(enabled)?;
+                if let Err(error) = next.save() {
+                    if let Err(rollback) = startup::set_portable_enabled(settings.open_on_startup) {
+                        eprintln!("Couldn’t restore the startup registration: {rollback}");
+                    }
+                    return Err(error);
+                }
+                *settings = next;
+                cx.notify();
+                Ok::<_, std::io::Error>(())
+            })
+            .err()
+            .map(|error| {
+                eprintln!("Couldn’t change startup: {error}");
+                "Couldn’t change the Windows startup setting."
+            });
+        cx.notify();
+    }
+
+    fn startup_group(&self, cx: &Context<Self>) -> Div {
+        let enabled = if self.packaged {
+            matches!(
+                self.startup_state,
+                Some(StartupTaskState::Enabled | StartupTaskState::EnabledByPolicy)
+            )
+        } else {
+            self.settings.read(cx).open_on_startup
+        };
+        let status = match self.startup_state {
+            Some(StartupTaskState::DisabledByUser) => {
+                Some("Re-enable wi-notch in Windows Settings → Apps → Startup.")
+            }
+            Some(StartupTaskState::DisabledByPolicy | StartupTaskState::EnabledByPolicy) => {
+                Some("Managed by Windows policy.")
+            }
+            _ => None,
+        };
+        let toggle = setting_switch("open-on-startup", enabled)
+            .when(self.startup_pending || status.is_some(), |toggle| {
+                toggle.opacity(0.5).cursor_default()
+            })
+            .when(!self.startup_pending && status.is_none(), |toggle| {
+                toggle.on_click(cx.listener(move |page, _, _, cx| {
+                    if page.packaged {
+                        page.update_packaged_startup(page.startup_state.map(|_| !enabled), cx);
+                    } else {
+                        page.set_portable_startup(!enabled, cx);
+                    }
+                }))
+            });
+        setting_group("Startup", [setting_row("Open on startup", toggle)]).when_some(
+            self.startup_error.or(status),
+            |group, message| {
+                group.child(
+                    div()
+                        .px(px(6.0))
+                        .text_size(px(11.0))
+                        .text_color(rgb(MUTED_TEXT))
+                        .child(message),
+                )
+            },
+        )
     }
 
     fn update_settings(
@@ -148,10 +256,12 @@ impl Render for GeneralPage {
             )
         });
 
-        div()
+        let content = div()
             .flex()
             .flex_col()
             .gap(px(12.0))
+            .pb(px(12.0))
+            .child(self.startup_group(cx))
             .child(setting_group(
                 "Notch",
                 [
@@ -165,6 +275,12 @@ impl Render for GeneralPage {
                 [setting_row("Sync visualizer", sync_switch)],
             ))
             .child(setting_group("Page order", page_rows))
-            .when(self.save_failed, |page| page.child(save_error()))
+            .when(self.save_failed, |page| page.child(save_error()));
+        div()
+            .id("general-settings")
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_y_scroll()
+            .child(content)
     }
 }

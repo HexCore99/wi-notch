@@ -20,6 +20,11 @@ fn main() {
         let height = 35.0;
 
         let mut settings = AppearanceSettings::load();
+        if !windows::startup::is_packaged()
+            && let Err(error) = windows::startup::set_portable_enabled(settings.open_on_startup)
+        {
+            eprintln!("Couldn’t configure wi-notch to open on startup: {error}");
+        }
         let displays = monitors();
         let monitor = selected_monitor(&displays, settings.monitor.as_deref())
             .expect("Failed to get a display");

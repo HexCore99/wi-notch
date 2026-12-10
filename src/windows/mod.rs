@@ -5,5 +5,6 @@ pub mod display;
 pub mod media;
 mod notification_history;
 pub mod notifications;
+pub mod startup;
 mod streams;
 pub mod window;

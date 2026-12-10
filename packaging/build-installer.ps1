@@ -52,6 +52,7 @@ if ($PSCmdlet.ParameterSetName -eq 'Package') {
     $manifest.Package.Properties.DisplayName = 'wi-notch'
     $manifest.Package.Properties.PublisherDisplayName = 'wi-notch'
     $manifest.SelectSingleNode('//*[local-name()="VisualElements"]').SetAttribute('DisplayName', 'wi-notch')
+    $manifest.SelectSingleNode('//*[local-name()="StartupTask"]').SetAttribute('DisplayName', 'wi-notch')
     $manifest.Save($manifestPath)
 
     $package = Join-Path $output 'wi-notch-x64.msix'

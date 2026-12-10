@@ -177,6 +177,7 @@ pub struct AppearanceSettings {
     pub top_gap: u32,
     pub offset: u32,
     pub monitor: Option<String>,
+    pub open_on_startup: bool,
     pub auto_minimal: bool,
     pub always_minimal: bool,
     pub sync_visualizer: bool,
@@ -201,6 +202,7 @@ impl Default for AppearanceSettings {
             top_gap: 0,
             offset: 5,
             monitor: None,
+            open_on_startup: true,
             auto_minimal: false,
             always_minimal: false,
             sync_visualizer: false,
@@ -307,6 +309,7 @@ mod tests {
             top_gap: 0,
             offset: 5,
             monitor: None,
+            open_on_startup: true,
             auto_minimal: false,
             always_minimal: false,
             sync_visualizer: false,
@@ -336,6 +339,7 @@ mod tests {
         let settings = AppearanceSettings::load_from(directory.path());
         assert_eq!(settings.background, Background::Charcoal);
         assert_eq!(settings.corners, Corners::Square);
+        assert!(settings.open_on_startup);
         assert_eq!(settings.animation, AnimationSettings::default());
         for sound in [
             AlertSound::Notification,
@@ -439,6 +443,7 @@ mod tests {
             top_gap: 125,
             offset: 15,
             monitor: Some("DISPLAY2".into()),
+            open_on_startup: false,
             auto_minimal: true,
             always_minimal: true,
             sync_visualizer: true,

@@ -91,7 +91,7 @@ impl SettingsView {
                 }
                 cx.new(|cx| Self {
                     page,
-                    general_page: cx.new(|_| GeneralPage::new(appearance.clone())),
+                    general_page: cx.new(|cx| GeneralPage::new(appearance.clone(), cx)),
                     appearance_page: cx.new(|_| AppearancePage::new(appearance.clone())),
                     animation_page: cx.new(|_| AnimationPage::new(appearance.clone())),
                     display_page: cx.new(|_| DisplayPage::new(appearance.clone())),
